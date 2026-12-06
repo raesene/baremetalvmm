@@ -132,10 +132,6 @@ func (s *Server) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 		saveVMLog(v, paths.VMs)
 	}
 
-	// Restore uses the snapshot's resource configuration (memory size is fixed).
-	v.CPUs = meta.CPUs
-	v.MemoryMB = meta.MemoryMB
-
 	logPath := fmt.Sprintf("%s/%s.log", paths.Logs, name)
 	if _, err := snapMgr.Restore(ctx, hv, netMgr, v, snapName, logPath, true); err != nil {
 		v.State = vm.StateError

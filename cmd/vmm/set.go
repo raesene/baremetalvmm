@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
@@ -22,9 +24,18 @@ Keys:
   autostart on|off                 Start the VM at boot (via vmm.service). New VMs default to on.
   restrict-local-networks on|off   Block the VM from the host, local/private networks and
                                    other VMs, leaving internet access. Applies immediately
-                                   to a running VM. Needs nftables.`,
+                                   to a running VM. Needs nftables.
+  cpus N                           vCPUs (1-32). The VM must be stopped.
+  memory MB                        Memory in MB (128-65536). The VM must be stopped.
+  disk MB                          Disk size in MB (256-1048576). The VM must be stopped.
+                                   The rootfs is grown in place; disks can't shrink.
+
+CPU, memory and disk changes take effect when the VM next starts.`,
 		Example: `  vmm set myvm autostart off
-  vmm set myvm restrict-local-networks on`,
+  vmm set myvm restrict-local-networks on
+  vmm set myvm cpus 4
+  vmm set myvm memory 8192
+  vmm set myvm disk 20480`,
 		Args:              cobra.ExactArgs(3),
 		ValidArgsFunction: completeVMNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -40,6 +51,34 @@ Keys:
 			}
 
 			switch key {
+			case "cpus", "memory", "disk":
+				n, err := strconv.Atoi(value)
+				if err != nil {
+					return fmt.Errorf("invalid %s value %q: give a whole number", key, value)
+				}
+				var want lifecycle.Resources
+				switch key {
+				case "cpus":
+					want.CPUs = n
+				case "memory":
+					want.MemoryMB = n
+				case "disk":
+					want.DiskSizeMB = n
+				}
+				changed, err := lifecycle.Resize(cfg, existingVM, want)
+				if err != nil {
+					return err
+				}
+				if len(changed) == 0 {
+					unit := " MB"
+					if key == "cpus" {
+						unit = ""
+					}
+					fmt.Printf("VM '%s': %s is already %s%s\n", name, key, value, unit)
+					return nil
+				}
+				fmt.Printf("VM '%s': %s (applies when the VM next starts)\n", name, strings.Join(changed, ", "))
+				return nil
 			case "autostart":
 				on, err := parseOnOff(value)
 				if err != nil {
@@ -68,7 +107,7 @@ Keys:
 					}
 				}
 			default:
-				return fmt.Errorf("unknown setting %q (supported: autostart, restrict-local-networks)", key)
+				return fmt.Errorf("unknown setting %q (supported: autostart, restrict-local-networks, cpus, memory, disk)", key)
 			}
 
 			if err := existingVM.Save(paths.VMs); err != nil {

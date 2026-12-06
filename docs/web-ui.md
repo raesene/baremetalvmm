@@ -34,6 +34,10 @@ To run it as a systemd service with a generated password, install with `--with-s
 - **JSON API** - REST API at `/api/v1/` for scripting and automation
 - **Authentication** - Session-based login with rate-limited password attempts
 
+## Resizing VMs
+
+A stopped VM's **Configuration** panel has a **resize** link for changing its vCPUs, memory and disk (the same as `vmm set <name> cpus|memory|disk`). The new sizes apply when the VM next starts; disks grow but can't shrink.
+
 ## Web Terminal
 
 Running VMs have a **Terminal** button on their detail page that opens a full-screen browser terminal. The terminal connects via WebSocket to an SSH session on the VM, giving you interactive shell access without needing a local SSH client.
@@ -92,6 +96,7 @@ curl http://localhost:8080/api/v1/health
 | GET | `/api/v1/vms` | List all VMs |
 | POST | `/api/v1/vms` | Create a VM. Optional `"nested": true` or `"backend": "cloud-hypervisor"` ([nested VMs](nested-virtualization.md)), and `"restrict_local_networks": true` ([internet only](networking.md#restricting-local-network-access)) |
 | GET | `/api/v1/vms/{name}` | Get VM details |
+| PATCH | `/api/v1/vms/{name}` | Resize a stopped VM: any of `{"cpus":4,"memory_mb":8192,"disk_size_mb":20480}`; returns the VM. 409 if it's running or the disk would shrink |
 | POST | `/api/v1/vms/{name}/start` | Start a VM; returns the VM with its new state |
 | POST | `/api/v1/vms/{name}/stop` | Stop a VM; returns the VM with its new state |
 | DELETE | `/api/v1/vms/{name}` | Delete a VM |

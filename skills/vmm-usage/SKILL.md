@@ -28,6 +28,7 @@ sudo vmm ssh <name> [-u user] [-- <command>]
 sudo vmm cp [-r] [-u user] <src> <dest>          # one side is <vm>:<path>
 sudo vmm console <name> [--full] [-n LINES]
 sudo vmm set <name> autostart|restrict-local-networks on|off
+sudo vmm set <name> cpus|memory|disk <N>   # stopped VMs only; memory/disk in MB
 sudo vmm snapshot create|list|show|restore|delete ...
 sudo vmm port-forward add|remove|list|apply ...
 sudo vmm mount list|sync ...
@@ -85,6 +86,10 @@ sudo vmm list --json   # machine-readable: array of VM records ([] when none)
 ### Autostart
 
 VMs start with the host by default (via `vmm.service`). Use `--no-autostart` on create, or `sudo vmm set <name> autostart off` later, for VMs that shouldn't.
+
+### Resizing
+
+vCPUs, memory and disk can't change while a VM runs. Stop it, then `sudo vmm set <name> cpus 4`, `memory 8192` or `disk 20480` (MB), and start it again. The disk is grown in place (rootfs and filesystem) and can't shrink. Restoring a snapshot puts back the sizes from when it was taken.
 
 ## Networking
 

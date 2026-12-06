@@ -220,10 +220,6 @@ func snapshotRestoreCmd() *cobra.Command {
 				fmt.Printf("Warning: snapshot was taken with %s %s but %s is installed; restore may fail.\n", meta.BackendName(), meta.BackendVersion, ver)
 			}
 
-			// Restore uses the snapshot's resource configuration.
-			v.CPUs = meta.CPUs
-			v.MemoryMB = meta.MemoryMB
-
 			fmt.Printf("Restoring VM '%s' from snapshot '%s'...\n", vmName, snapName)
 			logPath := fmt.Sprintf("%s/%s.log", paths.Logs, vmName)
 			if _, err := snapMgr.Restore(ctx, hv, netMgr, v, snapName, logPath, !noStart); err != nil {

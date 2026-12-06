@@ -222,6 +222,7 @@ func (m *Manager) Restore(ctx context.Context, hv hypervisor.Snapshotter, netMgr
 		return nil, fmt.Errorf("failed to restore rootfs: %w", err)
 	}
 	v.RootfsPath = meta.RootfsPath
+	rollBackSizes(v, meta)
 
 	for _, mnt := range meta.Mounts {
 		if err := copyFile(filepath.Join(dir, mnt.File), mnt.ImagePath); err != nil {
@@ -269,6 +270,24 @@ func (m *Manager) Restore(ctx context.Context, hv hypervisor.Snapshotter, netMgr
 	v.StartedAt = time.Now()
 
 	return meta, nil
+}
+
+// rollBackSizes puts back the vCPUs, memory and disk size the VM had when the
+// snapshot was taken, in case it was resized since. The restored guest runs
+// with the snapshot's machine config and the restored rootfs is the old
+// image, so the record would otherwise show sizes the VM doesn't have.
+func rollBackSizes(v *vm.VM, meta *Metadata) {
+	if meta.CPUs > 0 {
+		v.CPUs = meta.CPUs
+	}
+	if meta.MemoryMB > 0 {
+		v.MemoryMB = meta.MemoryMB
+	}
+	if info, err := os.Stat(meta.RootfsPath); err == nil {
+		if mb := int(info.Size() / (1024 * 1024)); mb < v.DiskSizeMB {
+			v.DiskSizeMB = mb
+		}
+	}
 }
 
 // BackendName returns the hypervisor that took the snapshot.

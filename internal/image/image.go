@@ -746,39 +746,49 @@ func (m *Manager) CreateVMRootfs(vmName string, vmDir string, diskSizeMB int, im
 		return "", fmt.Errorf("failed to copy rootfs: %w", err)
 	}
 
-	// Resize the rootfs if a size was specified
+	// Resize the rootfs if a size was specified. On failure the copy is
+	// removed: a later start would otherwise reuse it as is and boot with
+	// the unresized disk.
 	if diskSizeMB > 0 {
-		// Get current file size
-		info, _ := os.Stat(dstPath)
-		currentSizeMB := int(info.Size() / (1024 * 1024))
-
-		// Only resize if requested size is larger than current
-		if diskSizeMB > currentSizeMB {
-			fmt.Printf("Resizing rootfs to %d MB...\n", diskSizeMB)
-
-			// Expand the file to the desired size
-			// On failure the copy is removed: a later start would otherwise
-			// reuse it as is and boot with the unresized disk.
-			truncateCmd := exec.Command("truncate", "-s", fmt.Sprintf("%dM", diskSizeMB), dstPath)
-			if output, err := truncateCmd.CombinedOutput(); err != nil {
-				os.Remove(dstPath)
-				return "", fmt.Errorf("failed to expand rootfs file: %w: %s", err, string(output))
-			}
-
-			// Check the filesystem before resizing
-			e2fsckCmd := exec.Command("e2fsck", "-f", "-y", dstPath)
-			e2fsckCmd.Run() // Best effort, ignore errors
-
-			// Resize the ext4 filesystem to fill the file
-			resize2fsCmd := exec.Command("resize2fs", dstPath)
-			if output, err := resize2fsCmd.CombinedOutput(); err != nil {
-				os.Remove(dstPath)
-				return "", fmt.Errorf("failed to resize filesystem: %w: %s%s", err, string(output), unsupportedFeatureHint(string(output)))
-			}
+		if err := GrowRootfs(dstPath, diskSizeMB); err != nil {
+			os.Remove(dstPath)
+			return "", err
 		}
 	}
 
 	return dstPath, nil
+}
+
+// GrowRootfs grows an ext4 image file and its filesystem to sizeMB. It never
+// shrinks: an image already at least that size is left alone. The image must
+// not be in use by a running VM.
+func GrowRootfs(path string, sizeMB int) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("failed to stat rootfs: %w", err)
+	}
+	if int64(sizeMB)*1024*1024 <= info.Size() {
+		return nil
+	}
+	fmt.Printf("Resizing rootfs to %d MB...\n", sizeMB)
+
+	// Expand the file to the desired size
+	truncateCmd := exec.Command("truncate", "-s", fmt.Sprintf("%dM", sizeMB), path)
+	if output, err := truncateCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to expand rootfs file: %w: %s", err, string(output))
+	}
+
+	// resize2fs wants a freshly checked filesystem. Best effort: if the check
+	// finds something it can't fix, resize2fs refuses and says so.
+	e2fsckCmd := exec.Command("e2fsck", "-f", "-y", path)
+	e2fsckCmd.Run()
+
+	// Resize the ext4 filesystem to fill the file
+	resize2fsCmd := exec.Command("resize2fs", path)
+	if output, err := resize2fsCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to resize filesystem: %w: %s%s", err, string(output), unsupportedFeatureHint(string(output)))
+	}
+	return nil
 }
 
 // unsupportedFeatureHint explains resize2fs's "unsupported feature(s)" error.

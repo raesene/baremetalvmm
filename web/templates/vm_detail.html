@@ -48,6 +48,36 @@
                 <div><dt>SSH key</dt><dd>{{if .VM.SSHPublicKey}}configured{{else}}<span class="muted">managed key only</span>{{end}}</dd></div>
             </dl>
         </div>
+        <div class="panel-foot">
+            {{if or (eq (printf "%s" .VM.State) "running") (eq (printf "%s" .VM.State) "starting") (eq (printf "%s" .VM.State) "stopping")}}
+            Stop the VM to change its vCPUs, memory or disk.
+            {{else}}
+            <details class="resize"{{if .ResizeOpen}} open{{end}}>
+                <summary class="act">resize</summary>
+                <form method="POST" action="/vms/{{.VM.Name}}/resources" class="form" id="resize-form">
+                    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+                    <div class="grid grid-3 grid-tight">
+                        <div class="field">
+                            <label for="resize-cpus">vCPUs</label>
+                            <input type="number" id="resize-cpus" name="cpus" value="{{.VM.CPUs}}" min="1" max="32" required class="input">
+                        </div>
+                        <div class="field">
+                            <label for="resize-memory">Memory <span class="label-opt">MB</span></label>
+                            <input type="number" id="resize-memory" name="memory" value="{{.VM.MemoryMB}}" min="128" max="65536" required class="input">
+                        </div>
+                        <div class="field">
+                            <label for="resize-disk">Disk <span class="label-opt">MB</span></label>
+                            <input type="number" id="resize-disk" name="disk" value="{{.VM.DiskSizeMB}}" min="{{.VM.DiskSizeMB}}" max="1048576" required class="input">
+                        </div>
+                    </div>
+                    <p class="hint">Applies when the VM next starts. Disks can grow but not shrink.</p>
+                    <div class="form-actions">
+                        <button type="submit" class="btn btn-primary btn-sm" data-busy="Saving…">Save</button>
+                    </div>
+                </form>
+            </details>
+            {{end}}
+        </div>
     </section>
 
     <section class="panel">

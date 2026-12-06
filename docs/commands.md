@@ -13,6 +13,19 @@ Run vmm commands with `sudo`. The data directory (`/var/lib/vmm`) is root-only, 
 | `vmm list [--json]` | List all VMs; `--json` prints the VM records (`[]` when there are none) |
 | `vmm set <name> autostart on\|off` | Choose whether the VM starts at boot (via `vmm.service`; new VMs default to on) |
 | `vmm set <name> restrict-local-networks on\|off` | Block the VM from the host, local networks and other VMs, keeping internet access (applies immediately if running) |
+| `vmm set <name> cpus\|memory\|disk <N>` | Resize a stopped VM: vCPUs (1-32), memory in MB (128-65536) or disk in MB (256-1048576). Applies from the next start. The disk is grown in place and can't shrink |
+
+**Resizing**: Firecracker and Cloud Hypervisor fix a VM's vCPUs and memory at boot, so stop the VM, change it, and start it again:
+
+```bash
+sudo vmm stop myvm
+sudo vmm set myvm cpus 4
+sudo vmm set myvm memory 8192
+sudo vmm set myvm disk 20480   # grows the rootfs and its filesystem
+sudo vmm start myvm
+```
+
+Restoring a snapshot puts back the sizes the VM had when the snapshot was taken.
 
 **Note**: VMs must be explicitly started after creation. IP addresses are assigned at start time, not at creation time.
 

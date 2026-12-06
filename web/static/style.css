@@ -680,6 +680,12 @@ select.input option { background: var(--color-surface); color: var(--color-text)
 }
 .pf-remove:hover { color: var(--color-error); }
 
+/* VM page resize form, folded into the Configuration panel's footer */
+.resize > summary { list-style: none; display: inline-block; }
+.resize > summary::-webkit-details-marker { display: none; }
+.resize[open] > summary { margin-bottom: var(--space-3); }
+.resize .grid-tight { gap: var(--space-3); }
+.resize .input { padding: 7px 9px; }
 .inline-form { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .inline-form .input { width: auto; min-width: 14rem; }
 
