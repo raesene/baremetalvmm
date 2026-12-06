@@ -76,6 +76,7 @@ Future work (P4 — significant effort, deferred):
 - `internal/sshkey/` — VMM-managed Ed25519 SSH key pair (auto-generated in `/var/lib/vmm/ssh/`)
 - `internal/cluster/` — Cluster management. `--type kubeadm` (default): multi-node Kubernetes via kubeadm with CNI selection (`--cni cilium` default, or `--cni calico` for Calico via Tigera operator). `--type openshift`: single-node OpenShift-derived cluster via upstream MicroShift (`internal/cluster/openshift.go`), installed on the base Ubuntu rootfs over SSH using OKD payload images (no Red Hat subscription). Admin workstation support for both. `--nested` (kubeadm only) runs the nodes nested under Cloud Hypervisor for Kata Containers/KubeVirt: `Cluster.Nested` + `Cluster.ConfigureNodeVM` set each node VM's backend (the admin workstation stays on Firecracker), `lifecycle.CheckNestedCluster` validates up front (needs a k8s kernel, never falls back to nested-kernel), and `checkNodesHaveKVM` fails provisioning before kubeadm if a node has no `/dev/kvm` (a k8s-kernel from before KVM was added to the k8s profile). Node prep installs `vmm-k8s-mounts.service` (rshared `/` + bpffs at every boot, before containerd/kubelet); without it Cilium broke on any node restart ("/sys/fs/bpf ... not a shared mount")
 - **JSON output**: `vmm list --json` prints the stored `vm.VM` records (backend filled in); `vmm cluster list|show|create --json` print `cluster.Status` (`internal/cluster/status.go`), the stable machine-readable cluster shape that test harnesses parse. Add fields to it rather than renaming them, keep node roles `control-plane`/`worker`, and never put the join token or CA hash in it. `cluster create --json` swaps `os.Stdout` for stderr (`reserveStdoutForJSON`) so progress can't mix with the result
+- `internal/vmstats/` — VM resource use. CPU is the summed utime+stime of the hypervisor's vCPU threads (`fc_vcpu N` for Firecracker, `vcpuN` for Cloud Hypervisor; whole process if neither), memory is the process's VmRSS, which only grows. `Guest` is the guest's own view (meminfo, loadavg, `df /`) over SSH. Used by `vmm stats` and vmm-web (`internal/web/stats.go`): `statsHub` samples every 5s, keeps 15 minutes per VM in a `Recorder` (in memory, running VMs only) and sends each round as a `stats` event on `/events`; `guestPool` keeps one SSH connection per VM whose page is polling `guest-stats`, closed after a minute idle
 - `internal/guestfile/` — SFTP access to a running VM's filesystem (list, download, atomic upload via temp file + rename), used by the web UI file browser
 - `internal/web/` — Web UI handlers, auth, SSE, WebSocket terminal, file browser (`handlers_files.go`)
 - `web/` — Embedded templates and static assets (`go:embed`)
@@ -92,6 +93,7 @@ vmm start <name>
 vmm stop <name>
 vmm delete <name> [-f]
 vmm list [-a] [--json]
+vmm stats [name] [--guest] [--json] [--interval DUR]
 vmm set <name> autostart|restrict-local-networks on|off
 vmm set <name> cpus|memory|disk <N>    # stopped VMs only; memory/disk in MB
 vmm ssh <name> [-u user]

@@ -67,6 +67,11 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	ch := s.sseBroker.Subscribe()
 	defer s.sseBroker.Unsubscribe(ch)
+	var statsCh chan []byte
+	if s.stats != nil {
+		statsCh = s.stats.subscribe()
+		defer s.stats.unsubscribe(statsCh)
+	}
 
 	// Flush a comment straight away so the client sees the stream open
 	// rather than waiting for the first state change.
@@ -89,6 +94,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			fmt.Fprintf(w, "event: activity\ndata: %s\n\n", data)
+			flusher.Flush()
+		case data := <-statsCh:
+			fmt.Fprintf(w, "event: stats\ndata: %s\n\n", data)
 			flusher.Flush()
 		}
 	}

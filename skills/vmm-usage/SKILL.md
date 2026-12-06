@@ -24,6 +24,7 @@ sudo vmm start <name>
 sudo vmm stop <name>
 sudo vmm delete <name> [-f]
 sudo vmm list [--json]
+sudo vmm stats [name] [--guest] [--json]     # CPU/memory use of running VMs
 sudo vmm ssh <name> [-u user] [-- <command>]
 sudo vmm cp [-r] [-u user] <src> <dest>          # one side is <vm>:<path>
 sudo vmm console <name> [--full] [-n LINES]
@@ -86,6 +87,10 @@ sudo vmm list --json   # machine-readable: array of VM records ([] when none)
 ### Autostart
 
 VMs start with the host by default (via `vmm.service`). Use `--no-autostart` on create, or `sudo vmm set <name> autostart off` later, for VMs that shouldn't.
+
+### Resource use
+
+`sudo vmm stats` shows each running VM's CPU use (share of its vCPUs, measured over `--interval`, default 1s) and host memory backing it. Host memory only grows, so for what the guest is actually using add `--guest` (reads `/proc/meminfo`, load average and `df /` over SSH). `--json` gives `{host, vms: [{name, state, usage, guest}]}`. Use it to check whether a VM is CPU-bound before resizing it.
 
 ### Resizing
 

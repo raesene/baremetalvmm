@@ -6,6 +6,10 @@
     <td><span class="chip chip-{{.State}}" data-state><span class="dot"></span><span data-state-label>{{.State}}</span></span></td>
     <td class="num">{{.CPUs}}</td>
     <td class="num">{{.MemoryMB}}<span class="muted"> MB</span></td>
+    <td class="usage is-idle" data-usage>
+        <div class="usage-row"><span class="usage-label">cpu</span><span class="meter"><span data-meter="cpu"></span></span><span class="usage-val" data-val="cpu">—</span></div>
+        <div class="usage-row"><span class="usage-label">mem</span><span class="meter"><span data-meter="mem"></span></span><span class="usage-val" data-val="mem">—</span></div>
+    </td>
     <td class="data">{{if .IPAddress}}{{.IPAddress}}{{else}}<span class="muted">—</span>{{end}}</td>
     <td class="muted">{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
     <td class="right">

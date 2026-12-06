@@ -11,9 +11,20 @@ Run vmm commands with `sudo`. The data directory (`/var/lib/vmm`) is root-only, 
 | `vmm stop <name>` | Stop a running VM |
 | `vmm delete <name>` | Delete a VM and its resources |
 | `vmm list [--json]` | List all VMs; `--json` prints the VM records (`[]` when there are none) |
+| `vmm stats [name] [--guest] [--json] [--interval DUR]` | CPU and memory use of running VMs, measured over `--interval` (default 1s). `--guest` adds the guest's own memory, load and disk over SSH |
 | `vmm set <name> autostart on\|off` | Choose whether the VM starts at boot (via `vmm.service`; new VMs default to on) |
 | `vmm set <name> restrict-local-networks on\|off` | Block the VM from the host, local networks and other VMs, keeping internet access (applies immediately if running) |
 | `vmm set <name> cpus\|memory\|disk <N>` | Resize a stopped VM: vCPUs (1-32), memory in MB (128-65536) or disk in MB (256-1048576). Applies from the next start. The disk is grown in place and can't shrink |
+
+**Resource use**: `vmm stats` shows how busy each running VM is:
+
+```
+$ sudo vmm stats --guest
+NAME  CPU    VCPUS BUSY  HOST MEM          GUEST MEM        LOAD            DISK
+web   52.0%  1.04/2      514 MB / 1024 MB  524 MB / 984 MB  0.95 0.40 0.15  124 MB / 990 MB
+```
+
+CPU is the VM's vCPU threads' time as a share of its vCPUs. HOST MEM is the host RAM backing the VM, which grows as the guest touches memory and doesn't shrink when the guest frees it; GUEST MEM is what `free` inside the guest calls used. The web UI shows the same figures, with 15-minute charts on each VM's page.
 
 **Resizing**: Firecracker and Cloud Hypervisor fix a VM's vCPUs and memory at boot, so stop the VM, change it, and start it again:
 

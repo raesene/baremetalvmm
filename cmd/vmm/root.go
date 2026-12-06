@@ -30,6 +30,7 @@ func newRootCmd() *cobra.Command {
 		startCmd(),
 		stopCmd(),
 		setCmd(),
+		statsCmd(),
 		sshCmd(),
 		cpCmd(),
 		consoleCmd(),

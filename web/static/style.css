@@ -411,6 +411,115 @@ code, pre, kbd, .mono { font-family: var(--font-mono); letter-spacing: 0; }
 /* Allocation meter */
 .meter { margin-top: var(--space-3); height: 4px; background: var(--color-surface-2); border-radius: 2px; overflow: hidden; }
 .meter > span { display: block; height: 100%; background: var(--color-accent-data); }
+.meter > span { width: 0; border-radius: 2px; transition: width var(--motion); }
+.meter > span.is-warn { background: var(--color-warning); }
+.meter > span.is-crit { background: var(--color-error); }
+
+/* ---------- Resource use ---------- */
+
+/* VM list: a meter list, one cpu and one mem row per VM */
+.usage { min-width: 12rem; }
+.usage-row {
+    display: grid;
+    grid-template-columns: 1.9rem minmax(4rem, 1fr) 2.6rem;
+    align-items: center;
+    gap: var(--space-2);
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    color: var(--color-muted);
+}
+.usage-row + .usage-row { margin-top: 5px; }
+.usage-row .meter { margin-top: 0; }
+.usage-val { text-align: right; color: var(--color-text); font-variant-numeric: tabular-nums; }
+.usage.is-idle .usage-row { opacity: 0.35; }
+
+/* VM page: line charts of the last 15 minutes */
+.spark-head, .spark-axis {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 0.6rem;
+    color: var(--color-muted);
+}
+.spark-head { margin-top: var(--space-3); margin-bottom: 2px; }
+.spark-axis { margin-top: 4px; }
+.spark { position: relative; height: 72px; outline: none; cursor: crosshair; }
+.spark:focus-visible { box-shadow: 0 0 0 1px var(--color-accent); }
+.spark svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.spark .grid-line { stroke: var(--color-border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.spark .grid-line.is-base { stroke: var(--color-muted); opacity: 0.5; }
+.spark .line {
+    fill: none;
+    stroke: var(--color-accent-data);
+    stroke-width: 2;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+    vector-effect: non-scaling-stroke;
+}
+.spark .area { fill: rgba(91, 200, 214, 0.1); stroke: none; }
+.spark-cross { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--color-muted); pointer-events: none; display: none; }
+.spark-dot {
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--color-accent-data);
+    box-shadow: 0 0 0 2px var(--color-surface);
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    display: none;
+}
+.spark-tip {
+    position: absolute;
+    top: -4px;
+    transform: translate(-50%, -100%);
+    padding: 3px 7px;
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    color: var(--color-text);
+    white-space: nowrap;
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-border);
+    pointer-events: none;
+    display: none;
+    z-index: 2;
+}
+.spark.is-hover .spark-cross, .spark.is-hover .spark-dot, .spark.is-hover .spark-tip { display: block; }
+.spark-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    color: var(--color-muted);
+}
+
+/* VM page: guest memory split into used / cache / free */
+.segbar { display: flex; gap: 2px; height: 8px; margin-top: var(--space-4); }
+.segbar > span { min-width: 0; border-radius: 4px; transition: width var(--motion); }
+.segbar > span:empty { width: 0; }
+.seg-used, .sw-used { background: var(--color-accent-data); }
+.seg-cache, .sw-cache { background: #2C8794; }
+.seg-free, .sw-free { background: var(--color-surface-2); }
+.seg-free { flex: 1; }
+.seg-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-3);
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    color: var(--color-muted);
+}
+.sw { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 2px; vertical-align: 0; }
+.sw-free { box-shadow: inset 0 0 0 1px var(--color-border); }
+.seg-num { color: var(--color-text); }
+.kv-compact { margin-top: var(--space-3); }
+.kv-compact > div { padding: 5px 0; }
 
 /* ---------- Ledger tables ---------- */
 

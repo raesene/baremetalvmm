@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"golang.org/x/crypto/ssh"
 	"html/template"
 	"io/fs"
 	"log"
@@ -40,6 +41,8 @@ type Server struct {
 	apiKey       string
 	version      VersionInfo
 	updates      *updateChecker
+	stats        *statsHub
+	guests       *guestPool
 
 	maxUploadBytes int64
 }
@@ -61,9 +64,12 @@ func NewServer(cfg *config.Config, configPath, password, listenAddr string, ver 
 		apiKey:       hex.EncodeToString(b),
 		version:      ver,
 		updates:      newUpdateChecker(ver.Version),
+		stats:        newStatsHub(),
 
 		maxUploadBytes: DefaultMaxUploadBytes,
 	}
+
+	s.guests = newGuestPool(func() ([]ssh.AuthMethod, error) { return findSSHAuth(s.cfg.GetPaths().SSH) })
 
 	s.updates.artifacts = func() int {
 		releases, err := s.availableReleases(updateCheckInterval)
@@ -220,6 +226,9 @@ func (s *Server) setupRouter() {
 			r.Post("/vms", s.handleAPIVMCreate)
 			r.Get("/vms/{name}", s.handleAPIVMDetail)
 			r.Patch("/vms/{name}", s.handleAPIVMUpdate)
+			r.Get("/vms/{name}/stats", s.handleAPIVMStats)
+			r.Get("/vms/{name}/guest-stats", s.handleAPIVMGuestStats)
+			r.Get("/stats", s.handleAPIStats)
 			r.Post("/vms/{name}/start", s.handleAPIVMStart)
 			r.Post("/vms/{name}/stop", s.handleAPIVMStop)
 			r.Delete("/vms/{name}", s.handleAPIVMDelete)
@@ -268,6 +277,7 @@ func (s *Server) handleAPIKeyPage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Run() error {
 	go s.sseBroker.Start(s.cfg)
 	go s.updates.run()
+	go s.runStats()
 
 	srv := &http.Server{
 		Addr:              s.listenAddr,

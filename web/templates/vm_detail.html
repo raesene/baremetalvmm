@@ -114,6 +114,49 @@
     </section>
 </div>
 
+{{if eq (printf "%s" .VM.State) "running"}}
+<section class="panel mt-5" id="resources" data-resources="{{.VM.Name}}" data-vcpus="{{.VM.CPUs}}" data-memory-mb="{{.VM.MemoryMB}}">
+    <div class="panel-head">
+        <div><span class="hw">proc / usage · last 15 min</span><h2>Resources</h2></div>
+        <span class="muted xsmall mono">sampled every 5s</span>
+    </div>
+    <div class="grid grid-3 grid-tight">
+        <div class="stat">
+            <div class="stat-label">cpu.busy</div>
+            <div class="stat-value" data-res="cpu">—</div>
+            <div class="stat-note" data-res-note="cpu">of {{.VM.CPUs}} vCPU{{if gt .VM.CPUs 1}}s{{end}}</div>
+            <div class="spark-head"><span>100%</span></div>
+            <div class="spark" data-spark="cpu" tabindex="0" role="img" aria-label="CPU use over the last 15 minutes"></div>
+            <div class="spark-axis"><span>15 min ago</span><span>now</span></div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">memory.host</div>
+            <div class="stat-value" data-res="mem">—</div>
+            <div class="stat-note" data-res-note="mem">host RAM backing the VM, of {{.VM.MemoryMB}} MB</div>
+            <div class="spark-head"><span>{{.VM.MemoryMB}} MB</span></div>
+            <div class="spark" data-spark="mem" tabindex="0" role="img" aria-label="Host memory backing the VM over the last 15 minutes"></div>
+            <div class="spark-axis"><span>15 min ago</span><span>now</span></div>
+        </div>
+        <div class="stat" data-guest>
+            <div class="stat-label">guest.memory</div>
+            <div class="stat-value" data-guest-val="used">—</div>
+            <div class="stat-note" data-guest-val="note">connecting over SSH…</div>
+            <div class="segbar" aria-hidden="true"><span class="seg-used" data-seg="used"></span><span class="seg-cache" data-seg="cache"></span><span class="seg-free" data-seg="free"></span></div>
+            <ul class="seg-legend">
+                <li><span class="sw sw-used"></span>used <span class="seg-num" data-guest-val="used-v">—</span></li>
+                <li><span class="sw sw-cache"></span>cache <span class="seg-num" data-guest-val="cache-v">—</span></li>
+                <li><span class="sw sw-free"></span>free <span class="seg-num" data-guest-val="free-v">—</span></li>
+            </ul>
+            <dl class="kv kv-compact">
+                <div><dt>load avg</dt><dd data-guest-val="load">—</dd></div>
+                <div><dt>disk /</dt><dd data-guest-val="disk">—</dd></div>
+            </dl>
+        </div>
+    </div>
+    <div class="panel-foot">Host RAM only grows: once the guest has touched memory the host keeps it backed, even after the guest frees it. The guest's own view, read over SSH while this page is open, shows what's in use now.</div>
+</section>
+{{end}}
+
 <div class="grid {{if .VM.Mounts}}grid-2{{end}} mt-5">
     <section class="panel">
         <div class="panel-head">

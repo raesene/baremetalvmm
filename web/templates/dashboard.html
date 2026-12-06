@@ -32,6 +32,33 @@
     </section>
 </div>
 
+<section class="panel mb-5" id="host-usage">
+    <div class="panel-head">
+        <div><span class="hw">proc / live</span><h2>Host load</h2></div>
+        <span class="muted xsmall mono" data-host-val="running">running VMs, sampled every 5s</span>
+    </div>
+    <div class="grid grid-3 grid-tight">
+        <div class="stat">
+            <div class="stat-label">vcpu.busy</div>
+            <div class="stat-value"><span data-host-val="busy">—</span><span class="stat-unit" data-host-val="cores"></span></div>
+            <div class="meter"><span data-host-meter="busy"></span></div>
+            <div class="stat-note">vCPU time used by running VMs, in host cores</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">memory.in_use</div>
+            <div class="stat-value"><span data-host-val="rss">—</span><span class="stat-unit" data-host-val="memtotal"></span></div>
+            <div class="meter"><span data-host-meter="rss"></span></div>
+            <div class="stat-note">host RAM backing running VMs</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">memory.committed</div>
+            <div class="stat-value"><span data-host-val="committed">—</span><span class="stat-unit" data-host-val="memtotal2"></span></div>
+            <div class="meter"><span data-host-meter="committed"></span></div>
+            <div class="stat-note" data-host-val="available">running VMs' configured memory</div>
+        </div>
+    </div>
+</section>
+
 <div class="grid grid-main-side">
     <section class="panel">
         <div class="panel-head">

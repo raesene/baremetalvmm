@@ -100,6 +100,314 @@ document.body.addEventListener('htmx:configRequest', function(event) {
         updateChips(ev);
         appendLog(ev);
     });
+    // Resource samples (every 5s) are handled by the resources module below.
+    source.addEventListener('stats', function(e) {
+        var snap;
+        try { snap = JSON.parse(e.data); } catch (err) { return; }
+        document.dispatchEvent(new CustomEvent('vmm:stats', { detail: snap }));
+    });
+})();
+
+// Resource use. vmm-web samples every running VM's hypervisor process every
+// 5s and sends each round as a `stats` event ({time, host, vms: {name:
+// usage}}). This fills the VM list's meters, the dashboard's host load and,
+// on a running VM's page, its 15-minute charts and the guest's own memory
+// view (polled over SSH while the page is open).
+(function() {
+    var rows = document.querySelectorAll('[data-usage]');
+    var hostPanel = document.getElementById('host-usage');
+    var resources = document.getElementById('resources');
+    if (!rows.length && !hostPanel && !resources) return;
+
+    var WINDOW_MS = 15 * 60 * 1000;
+    var INTERVAL_MS = 5000;
+    var SVGNS = 'http://www.w3.org/2000/svg';
+
+    function fmtBytes(b) {
+        var mb = b / 1048576;
+        if (mb < 1024) return Math.round(mb) + ' MB';
+        return (mb / 1024).toFixed(mb < 10240 ? 1 : 0) + ' GB';
+    }
+    function fmtPct(p) { return (p < 10 ? p.toFixed(1) : Math.round(p)) + '%'; }
+    function clock(t) { return new Date(t).toLocaleTimeString([], { hour12: false }); }
+    function severity(el, pct) {
+        el.classList.toggle('is-warn', pct >= 75 && pct < 90);
+        el.classList.toggle('is-crit', pct >= 90);
+    }
+    function setText(root, sel, text) {
+        var el = root.querySelector(sel);
+        if (el) el.textContent = text;
+    }
+
+    // VM list: cpu and mem meters per running VM.
+    function applyRows(snap) {
+        document.querySelectorAll('[data-usage]').forEach(function(cell) {
+            var row = cell.closest('[data-vm]');
+            var u = row && snap.vms[row.getAttribute('data-vm')];
+            var cpuBar = cell.querySelector('[data-meter="cpu"]');
+            var memBar = cell.querySelector('[data-meter="mem"]');
+            cell.classList.toggle('is-idle', !u);
+            if (!u) {
+                cpuBar.style.width = memBar.style.width = '0';
+                setText(cell, '[data-val="cpu"]', '\u2014');
+                setText(cell, '[data-val="mem"]', '\u2014');
+                cell.removeAttribute('title');
+                return;
+            }
+            cpuBar.style.width = u.cpu_percent + '%';
+            severity(cpuBar, u.cpu_percent);
+            // Host RSS climbs towards 100% in any VM that has been busy, so
+            // memory isn't coloured by severity.
+            memBar.style.width = u.mem_percent + '%';
+            setText(cell, '[data-val="cpu"]', fmtPct(u.cpu_percent));
+            setText(cell, '[data-val="mem"]', fmtPct(u.mem_percent));
+            cell.title = 'CPU: ' + u.vcpus_busy.toFixed(2) + ' of ' + u.vcpus + ' vCPUs busy\n' +
+                'Memory: ' + fmtBytes(u.rss_bytes) + ' of ' + u.memory_mb + ' MB backed by host RAM';
+        });
+    }
+
+    // Dashboard: host-wide totals against capacity.
+    function applyHost(snap) {
+        if (!hostPanel) return;
+        var h = snap.host;
+        var memTotal = h.mem_total_bytes || 0;
+        function meter(name, pct) {
+            var el = hostPanel.querySelector('[data-host-meter="' + name + '"]');
+            if (!el) return;
+            el.style.width = Math.min(100, pct) + '%';
+            severity(el, pct);
+        }
+        setText(hostPanel, '[data-host-val="busy"]', h.vcpus_busy.toFixed(1));
+        setText(hostPanel, '[data-host-val="cores"]', 'of ' + h.cores + ' cores');
+        meter('busy', h.cores ? h.vcpus_busy / h.cores * 100 : 0);
+        setText(hostPanel, '[data-host-val="rss"]', fmtBytes(h.vms_rss_bytes));
+        setText(hostPanel, '[data-host-val="memtotal"]', 'of ' + fmtBytes(memTotal));
+        meter('rss', memTotal ? h.vms_rss_bytes / memTotal * 100 : 0);
+        setText(hostPanel, '[data-host-val="committed"]', fmtBytes(h.committed_mb * 1048576));
+        setText(hostPanel, '[data-host-val="memtotal2"]', 'of ' + fmtBytes(memTotal));
+        meter('committed', memTotal ? h.committed_mb * 1048576 / memTotal * 100 : 0);
+        setText(hostPanel, '[data-host-val="available"]',
+            'running VMs\u2019 configured memory \u00b7 ' + fmtBytes(h.mem_available_bytes) + ' free on host');
+        setText(hostPanel, '[data-host-val="running"]',
+            h.running_vms + ' running VM' + (h.running_vms === 1 ? '' : 's') + ', sampled every 5s');
+    }
+
+    // A single-series line chart of the last 15 minutes. points: [{t, v}].
+    function Spark(el, max, fmt, label) {
+        this.el = el;
+        this.max = max;
+        this.fmt = fmt;
+        this.label = label;
+        this.points = [];
+        this.index = -1;
+        el.innerHTML = '';
+        this.svg = document.createElementNS(SVGNS, 'svg');
+        this.svg.setAttribute('viewBox', '0 0 300 100');
+        this.svg.setAttribute('preserveAspectRatio', 'none');
+        this.svg.setAttribute('aria-hidden', 'true');
+        [[0, 'grid-line'], [50, 'grid-line'], [100, 'grid-line is-base']].forEach(function(g) {
+            var line = document.createElementNS(SVGNS, 'line');
+            line.setAttribute('x1', 0); line.setAttribute('x2', 300);
+            line.setAttribute('y1', g[0]); line.setAttribute('y2', g[0]);
+            line.setAttribute('class', g[1]);
+            this.svg.appendChild(line);
+        }, this);
+        this.area = document.createElementNS(SVGNS, 'path');
+        this.area.setAttribute('class', 'area');
+        this.line = document.createElementNS(SVGNS, 'path');
+        this.line.setAttribute('class', 'line');
+        this.svg.appendChild(this.area);
+        this.svg.appendChild(this.line);
+        el.appendChild(this.svg);
+        this.empty = document.createElement('div');
+        this.empty.className = 'spark-empty';
+        this.empty.textContent = 'collecting samples\u2026';
+        el.appendChild(this.empty);
+        this.cross = document.createElement('div');
+        this.cross.className = 'spark-cross';
+        this.dot = document.createElement('div');
+        this.dot.className = 'spark-dot';
+        this.tip = document.createElement('div');
+        this.tip.className = 'spark-tip';
+        el.appendChild(this.cross);
+        el.appendChild(this.dot);
+        el.appendChild(this.tip);
+
+        var self = this;
+        el.addEventListener('mousemove', function(e) {
+            var rect = el.getBoundingClientRect();
+            self.hoverAt((e.clientX - rect.left) / rect.width);
+        });
+        el.addEventListener('mouseleave', function() { self.hide(); });
+        el.addEventListener('focus', function() { self.show(self.points.length - 1); });
+        el.addEventListener('blur', function() { self.hide(); });
+        el.addEventListener('keydown', function(e) {
+            if (e.key === 'ArrowLeft') { self.show(Math.max(0, self.index - 1)); e.preventDefault(); }
+            if (e.key === 'ArrowRight') { self.show(Math.min(self.points.length - 1, self.index + 1)); e.preventDefault(); }
+        });
+    }
+    Spark.prototype.x = function(t) { return (t - (this.now - WINDOW_MS)) / WINDOW_MS * 300; };
+    Spark.prototype.y = function(v) { return 100 - Math.min(1, Math.max(0, v / this.max)) * 100; };
+    Spark.prototype.add = function(t, v) {
+        this.points.push({ t: t, v: v });
+        this.render();
+    };
+    Spark.prototype.render = function() {
+        this.now = Date.now();
+        var cutoff = this.now - WINDOW_MS;
+        while (this.points.length && this.points[0].t < cutoff) this.points.shift();
+        this.empty.style.display = this.points.length > 1 ? 'none' : '';
+        // Break the line where samples are missing (vmm-web restarted, a
+        // VM paused for a snapshot) rather than draw a misleading slope.
+        var line = '', area = '', start = null, prev = null, self = this;
+        function close() {
+            if (start !== null) area += 'L' + self.x(prev.t).toFixed(1) + ',100L' + self.x(start.t).toFixed(1) + ',100Z';
+        }
+        this.points.forEach(function(p) {
+            var xy = self.x(p.t).toFixed(1) + ',' + self.y(p.v).toFixed(1);
+            if (!prev || p.t - prev.t > INTERVAL_MS * 2.5) {
+                close();
+                line += 'M' + xy;
+                area += 'M' + xy;
+                start = p;
+            } else {
+                line += 'L' + xy;
+                area += 'L' + xy;
+            }
+            prev = p;
+        });
+        close();
+        this.line.setAttribute('d', line);
+        this.area.setAttribute('d', area);
+        if (this.points.length) {
+            var last = this.points[this.points.length - 1];
+            var peak = Math.max.apply(null, this.points.map(function(p) { return p.v; }));
+            this.el.setAttribute('aria-label', this.label + ': ' + this.fmt(last.v) + ' now, peak ' + this.fmt(peak) + ' in the last 15 minutes');
+        }
+        if (this.el.classList.contains('is-hover') && this.index >= 0) this.show(Math.min(this.index, this.points.length - 1));
+    };
+    Spark.prototype.hoverAt = function(frac) {
+        if (!this.points.length) return;
+        var t = this.now - WINDOW_MS + frac * WINDOW_MS;
+        var best = 0;
+        for (var i = 1; i < this.points.length; i++) {
+            if (Math.abs(this.points[i].t - t) < Math.abs(this.points[best].t - t)) best = i;
+        }
+        this.show(best);
+    };
+    Spark.prototype.show = function(i) {
+        if (i < 0 || i >= this.points.length) return;
+        this.index = i;
+        var p = this.points[i];
+        var left = this.x(p.t) / 300 * 100;
+        var top = this.y(p.v);
+        this.cross.style.left = left + '%';
+        this.dot.style.left = left + '%';
+        this.dot.style.top = top + '%';
+        // Keep the tooltip inside the chart at either end.
+        this.tip.style.left = Math.min(85, Math.max(15, left)) + '%';
+        this.tip.textContent = clock(p.t) + ' \u00b7 ' + this.fmt(p.v);
+        this.el.classList.add('is-hover');
+    };
+    Spark.prototype.hide = function() { this.el.classList.remove('is-hover'); };
+
+    // VM page: charts, current values, and the guest view.
+    var cpuSpark, memSpark, vmName, memoryMB;
+    if (resources) {
+        vmName = resources.getAttribute('data-resources');
+        memoryMB = parseInt(resources.getAttribute('data-memory-mb'), 10) || 1;
+        cpuSpark = new Spark(resources.querySelector('[data-spark="cpu"]'), 100, fmtPct, 'CPU use');
+        memSpark = new Spark(resources.querySelector('[data-spark="mem"]'), memoryMB,
+            function(v) { return Math.round(v) + ' MB'; }, 'Host memory');
+        fetch('/api/v1/vms/' + encodeURIComponent(vmName) + '/stats', { credentials: 'same-origin' })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(data) {
+                if (!data) return;
+                data.history.forEach(function(u) { addUsage(u, false); });
+                cpuSpark.render();
+                memSpark.render();
+                if (data.history.length) applyCurrent(data.history[data.history.length - 1]);
+            });
+        pollGuest();
+    }
+
+    function addUsage(u, draw) {
+        var t = new Date(u.time).getTime();
+        var last = cpuSpark.points[cpuSpark.points.length - 1];
+        if (last && t <= last.t) return; // already have it (history raced the stream)
+        cpuSpark.points.push({ t: t, v: u.cpu_percent });
+        memSpark.points.push({ t: t, v: u.rss_bytes / 1048576 });
+        if (draw) { cpuSpark.render(); memSpark.render(); }
+    }
+
+    function applyCurrent(u) {
+        setText(resources, '[data-res="cpu"]', fmtPct(u.cpu_percent));
+        setText(resources, '[data-res-note="cpu"]', u.vcpus_busy.toFixed(2) + ' of ' + u.vcpus + ' vCPU' + (u.vcpus === 1 ? '' : 's') + ' busy');
+        setText(resources, '[data-res="mem"]', fmtBytes(u.rss_bytes));
+    }
+
+    function applyDetail(snap) {
+        if (!resources) return;
+        var u = snap.vms[vmName];
+        if (!u) return;
+        addUsage(u, true);
+        applyCurrent(u);
+    }
+
+    function applyGuest(g) {
+        var box = resources.querySelector('[data-guest]');
+        var total = g.mem_total_bytes;
+        setText(box, '[data-guest-val="used"]', fmtBytes(g.mem_used_bytes));
+        setText(box, '[data-guest-val="note"]', 'used of ' + fmtBytes(total) + ' seen by the guest');
+        ['used', 'cache', 'free'].forEach(function(k) {
+            var bytes = g['mem_' + k + '_bytes'];
+            var seg = box.querySelector('[data-seg="' + k + '"]');
+            if (k !== 'free') seg.style.width = (total ? bytes / total * 100 : 0) + '%';
+            setText(box, '[data-guest-val="' + k + '-v"]', fmtBytes(bytes));
+        });
+        setText(box, '[data-guest-val="load"]', [g.load1, g.load5, g.load15].map(function(l) { return l.toFixed(2); }).join('  '));
+        setText(box, '[data-guest-val="disk"]', g.disk_total_bytes ?
+            fmtBytes(g.disk_used_bytes) + ' of ' + fmtBytes(g.disk_total_bytes) + ' (' + Math.round(g.disk_used_bytes / g.disk_total_bytes * 100) + '%)' : '\u2014');
+    }
+
+    // Poll the guest every 10s while the page is visible; vmm-web closes
+    // the SSH connection once nobody has asked for a minute.
+    function pollGuest() {
+        if (document.hidden) { setTimeout(pollGuest, 10000); return; }
+        fetch('/api/v1/vms/' + encodeURIComponent(vmName) + '/guest-stats', { credentials: 'same-origin' })
+            .then(function(r) { return r.json().then(function(body) { return { ok: r.ok, body: body }; }); })
+            .then(function(res) {
+                if (res.ok) applyGuest(res.body);
+                else setText(resources, '[data-guest-val="note"]', 'guest view unavailable: ' + (res.body.error || 'error'));
+            })
+            .catch(function() { setText(resources, '[data-guest-val="note"]', 'guest view unavailable'); })
+            .then(function() { setTimeout(pollGuest, 10000); });
+    }
+
+    function apply(snap) {
+        if (!snap || !snap.vms) return;
+        applyRows(snap);
+        applyHost(snap);
+        applyDetail(snap);
+    }
+
+    document.addEventListener('vmm:stats', function(e) { apply(e.detail); });
+    if (rows.length || hostPanel) {
+        fetch('/api/v1/stats', { credentials: 'same-origin' })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(snap) {
+                if (!snap) return;
+                applyRows(snap);
+                applyHost(snap);
+            });
+    }
+    // Rows swapped in by HTMX (start/stop buttons) start blank; fill them
+    // from the latest round straight away.
+    document.body.addEventListener('htmx:afterSwap', function() {
+        fetch('/api/v1/stats', { credentials: 'same-origin' })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(snap) { if (snap) applyRows(snap); });
+    });
 })();
 
 // Port forward management on VM create form

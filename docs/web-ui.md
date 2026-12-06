@@ -24,7 +24,8 @@ To run it as a systemd service with a generated password, install with `--with-s
 
 ## Features
 
-- **Dashboard** - Overview of all VMs and clusters with resource usage stats
+- **Dashboard** - Overview of all VMs and clusters, with live host load (vCPU time used against host cores, host RAM backing VMs, and memory committed to running VMs)
+- **Resource use** - CPU and memory meters for each running VM on the VMs page, and on a running VM's page a Resources panel with 15-minute charts and the guest's own memory, load average and disk use (see [Resource use](#resource-use))
 - **VM Management** - Create, start, stop, and delete VMs from the browser, including nested VMs (the **Nested virtualization** checkbox; see [Nested Virtualization](nested-virtualization.md)) and internet-only VMs (the **Restrict local networks** checkbox; see [Restricting Local Network Access](networking.md#restricting-local-network-access))
 - **Web Terminal** - Browser-based SSH terminal for running VMs (xterm.js + WebSocket)
 - **File Browser** - Browse, upload to, and download from a running VM's filesystem
@@ -37,6 +38,16 @@ To run it as a systemd service with a generated password, install with `--with-s
 ## Resizing VMs
 
 A stopped VM's **Configuration** panel has a **resize** link for changing its vCPUs, memory and disk (the same as `vmm set <name> cpus|memory|disk`). The new sizes apply when the VM next starts; disks grow but can't shrink.
+
+## Resource use
+
+vmm-web samples every running VM's hypervisor process every 5 seconds and keeps the last 15 minutes in memory (lost when vmm-web restarts, like the activity log). New samples reach open pages over the existing `/events` stream.
+
+- **CPU** is the time the VM's vCPU threads ran, as a share of its vCPUs: 100% means every vCPU was busy. It matches `top` on the host for the hypervisor process.
+- **Host memory** is the hypervisor process's resident memory: the guest RAM the host has had to back. It only grows. Once the guest touches memory, even for page cache, the host keeps it backed after the guest frees it, so a VM that has been busy shows most of its memory here.
+- **Guest memory** (VM page only) is read inside the guest over SSH with the vmm-managed key, every 10 seconds while the page is open: used (as `free` shows it), cache and free, plus the load average and root disk use. vmm-web drops the SSH connection a minute after the page closes. If the guest can't be reached over SSH, the panel says so and the host figures still work.
+
+The same figures are in the CLI: `sudo vmm stats [name] [--guest] [--json]`.
 
 ## Web Terminal
 
@@ -96,6 +107,9 @@ curl http://localhost:8080/api/v1/health
 | GET | `/api/v1/vms` | List all VMs |
 | POST | `/api/v1/vms` | Create a VM. Optional `"nested": true` or `"backend": "cloud-hypervisor"` ([nested VMs](nested-virtualization.md)), and `"restrict_local_networks": true` ([internet only](networking.md#restricting-local-network-access)) |
 | GET | `/api/v1/vms/{name}` | Get VM details |
+| GET | `/api/v1/stats` | Latest resource sample: `{time, host, vms: {name: usage}}`; usage has `cpu_percent`, `vcpus_busy`, `vcpus`, `rss_bytes`, `memory_mb`, `mem_percent` |
+| GET | `/api/v1/vms/{name}/stats` | A VM's last 15 minutes of usage, oldest first (`history`), sampled every `interval_seconds` |
+| GET | `/api/v1/vms/{name}/guest-stats` | The guest's own memory, load average and root disk use, read over SSH. 409 if the VM isn't running, 502 if SSH fails |
 | PATCH | `/api/v1/vms/{name}` | Resize a stopped VM: any of `{"cpus":4,"memory_mb":8192,"disk_size_mb":20480}`; returns the VM. 409 if it's running or the disk would shrink |
 | POST | `/api/v1/vms/{name}/start` | Start a VM; returns the VM with its new state |
 | POST | `/api/v1/vms/{name}/stop` | Stop a VM; returns the VM with its new state |
