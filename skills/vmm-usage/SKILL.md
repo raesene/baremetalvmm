@@ -138,7 +138,7 @@ Restore is in place only (same VM, same IP/MAC); a snapshot can't be used to clo
 sudo vmm image pull    # downloads default kernel + rootfs
 ```
 
-This downloads `vmlinux.bin` (Linux 6.1 LTS kernel) and `rootfs.ext4` (Ubuntu 24.04) from GitHub releases.
+This downloads `vmlinux.bin` (Linux 6.18 LTS kernel) and `rootfs.ext4` (Ubuntu 24.04) from GitHub releases.
 
 ### List available images and kernels
 
@@ -155,7 +155,7 @@ Pull a non-default artifact by its local name: `sudo vmm kernel pull security-ke
 
 | Name | Series | Use case |
 |------|--------|----------|
-| `vmlinux.bin` (default) | 6.1 LTS | General-purpose VMs |
+| `vmlinux.bin` (default) | 6.18 LTS | General-purpose VMs |
 | `k8s-kernel` | 6.6 LTS | Kubernetes clusters (Cilium/BPF, AppArmor, KVM for nested nodes) |
 | `security-kernel` | 6.12 LTS | Security testing (broad module coverage) |
 | `security-kernel-<series>` | 5.10, 5.15, 6.1, 6.6, 6.18 | Same, other LTS series (e.g. `security-kernel-5.15`) |

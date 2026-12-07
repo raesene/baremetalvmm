@@ -83,7 +83,7 @@ jobs:
           - Serial console on ttyS0
           - systemd-networkd
 
-          **Pair with**: \`kernel-*\` (Default VM Kernel, Linux 6.1 LTS)
+          **Pair with**: \`kernel-*\` (Default VM Kernel, Linux 6.18 LTS)
 
           Quick start:
           \`\`\`

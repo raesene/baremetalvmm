@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_series:
-        description: 'Kernel series for the default kernel (e.g. 6.1)'
+        description: 'Kernel series for the default kernel (e.g. 6.18)'
         required: false
-        default: '6.1'
+        default: '6.18'
       only:
         description: 'Build only this kernel variant (manual runs)'
         required: false
@@ -40,7 +40,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'default'
     runs-on: ubuntu-latest
     env:
-      KERNEL_SERIES: ${{ github.event.inputs.kernel_series || '6.1' }}
+      KERNEL_SERIES: ${{ github.event.inputs.kernel_series || '6.18' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

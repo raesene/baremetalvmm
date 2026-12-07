@@ -1660,7 +1660,7 @@ func (m *Manager) DownloadRootfsFromRelease(url, localName string) error {
 func describeKernel(name string, isDefault bool) string {
 	switch {
 	case isDefault:
-		return "General-purpose VM kernel (Linux 6.1 LTS)"
+		return "General-purpose VM kernel (Linux 6.18 LTS)"
 	case strings.HasPrefix(name, "k8s-"):
 		return "Kubernetes cluster kernel (Linux 6.6 LTS, Cilium/BPF)"
 	case strings.HasPrefix(name, "nested-"):

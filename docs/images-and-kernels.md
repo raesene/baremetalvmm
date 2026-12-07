@@ -9,7 +9,7 @@ $ sudo vmm image list
 Kernels:
   - k8s-kernel             32.4 MB  Kubernetes cluster kernel (Linux 6.6 LTS, Cilium/BPF)
   - security-kernel        85.2 MB  Security testing kernel (Linux 6.12 LTS, broad module coverage)
-  - vmlinux.bin            72.7 MB  General-purpose VM kernel (Linux 6.1 LTS) (default)
+  - vmlinux.bin            72.7 MB  General-purpose VM kernel (Linux 6.18 LTS) (default)
 
 Root filesystems:
   - k8s-1.36.0           2048.0 MB  Kubernetes image (kubeadm/containerd pre-installed)
@@ -33,7 +33,7 @@ Kernels and rootfs images follow a prefix-based naming convention so that `vmm i
 
 | Prefix | Kernel meaning | Rootfs meaning |
 |--------|---------------|----------------|
-| *(default)* | General-purpose (Linux 6.1 LTS, all built-in) | Ubuntu 24.04 base (systemd, SSH, networking) |
+| *(default)* | General-purpose (Linux 6.18 LTS, all built-in) | Ubuntu 24.04 base (systemd, SSH, networking) |
 | `k8s-` | Kubernetes/Cilium (Linux 6.6 LTS, BPF JIT, VXLAN, modules) | Kubernetes (kubeadm/containerd pre-installed) |
 | `security-` | Security testing (Linux 6.12 LTS, broad module coverage) | *(not yet used)* |
 | `kasan-` | KASAN security kernel (memory sanitizer + broad modules) | *(not yet used)* |
@@ -52,7 +52,7 @@ $ sudo vmm kernel list --remote
 Querying GitHub releases...
 Available kernels on GitHub:
   ✓ security-kernel       Security testing kernel (security-kernel-6.6.143, broad module coverage)
-  ✓ vmlinux.bin           General-purpose VM kernel (kernel-6.1.176)
+  ✓ vmlinux.bin           General-purpose VM kernel (kernel-6.18.67)
     kasan-kernel          KASAN security kernel (kasan-kernel-6.6.143, memory sanitizer)
   ✓ k8s-kernel            Kubernetes cluster kernel (k8s-kernel-6.6.143, Cilium/BPF)
 

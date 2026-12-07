@@ -32,7 +32,7 @@ sudo vmm cluster create calico-test --cni calico --workers 1
 
 ## Kernel and Rootfs Requirements
 
-Clusters need the `k8s-kernel` (Linux 6.6 LTS) for Cilium BPF support. If `k8s-kernel` is available locally, it is auto-selected automatically — you don't need to pass `--kernel k8s-kernel` explicitly. It is **not** pulled automatically: if it's missing the default 6.1 kernel is used and Cilium will fail, so run `sudo vmm kernel pull k8s-kernel` once before the first cluster (`sudo vmm kernel list` to check). OpenShift clusters prefer `security-kernel` (6.12) when present, then `k8s-kernel`.
+Clusters need the `k8s-kernel` (Linux 6.6 LTS) for Cilium BPF support. If `k8s-kernel` is available locally, it is auto-selected automatically — you don't need to pass `--kernel k8s-kernel` explicitly. It is **not** pulled automatically: if it's missing the default kernel (6.18, no Cilium options) is used and Cilium will fail, so run `sudo vmm kernel pull k8s-kernel` once before the first cluster (`sudo vmm kernel list` to check). OpenShift clusters prefer `security-kernel` (6.12) when present, then `k8s-kernel`.
 
 Pre-built K8s rootfs images (`k8s-<version>.ext4`) include containerd and kubeadm pre-installed, cutting provisioning time significantly. If not available locally, vmm attempts to download from GitHub releases. If that fails, packages are installed at runtime over the network (~30-60s extra per node).
 

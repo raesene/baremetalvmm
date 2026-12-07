@@ -163,7 +163,7 @@ sudo vmm console kasan-test --full | grep -A 30 "BUG: KASAN"
 
 ## Default vs Security Kernel
 
-The **default kernel** (6.1 LTS) and **k8s kernel** (6.6 LTS) include only the subsystems needed for running VMs and Kubernetes. They have a smaller attack surface and are what you'd use for normal development work.
+The **default kernel** (6.18 LTS) and **k8s kernel** (6.6 LTS) include only the subsystems needed for running VMs and Kubernetes. They have a smaller attack surface and are what you'd use for normal development work.
 
 The **security kernels** (5.10 through 6.18 LTS) deliberately enable a broad set of subsystems to match what's available on stock Linux installations, making them suitable for reproducing PoC exploits. Having multiple LTS series available lets you test against kernels that lack specific patches — useful when a CVE fix was backported to some series but not others.
 

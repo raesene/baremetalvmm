@@ -144,7 +144,7 @@ Create flag defaults can be set in `/etc/vmm/config.json` under `vm_defaults`. R
 
 All profiles start from Firecracker's minimal CI config and layer options on top.
 
-- **`default`** — Minimal Firecracker config with Docker/K8s networking (BPF JIT, cgroups, namespaces, iptables/nftables, overlay FS). Used for standalone VMs (6.1 LTS). Also enables the i8042 controller and AT keyboard (`CONFIG_INPUT_KEYBOARD` + `CONFIG_KEYBOARD_ATKBD`, enforced: the build fails without them) so Firecracker's Ctrl+Alt+Del shutdown reaches the guest; before v0.17.0 ATKBD was silently dropped and every Firecracker stop was a SIGTERM.
+- **`default`** — Minimal Firecracker config with Docker/K8s networking (BPF JIT, cgroups, namespaces, iptables/nftables, overlay FS). Used for standalone VMs (6.18 LTS). Also enables the i8042 controller and AT keyboard (`CONFIG_INPUT_KEYBOARD` + `CONFIG_KEYBOARD_ATKBD`, enforced: the build fails without them) so Firecracker's Ctrl+Alt+Del shutdown reaches the guest; before v0.17.0 ATKBD was silently dropped and every Firecracker stop was a SIGTERM.
 - **`k8s`** — Extends `default` with Datadog and eBPF observability support, plus the shared nested-virtualization options (`add_nested_virt_options`: KVM, vhost-net/vsock, evdev + ACPI button, and the u32/mirred tc redirects Kata's default network model needs), so the same kernel serves Firecracker and nested (Cloud Hypervisor) cluster nodes. Adds BTF (`CONFIG_DEBUG_INFO_BTF`, requires `dwarves` package for `pahole`), dynamic ftrace (`CONFIG_FUNCTION_TRACER`, `CONFIG_DYNAMIC_FTRACE`), kprobes/uprobes, perf events, traffic-control BPF, conntrack netlink, and securityfs. Also matches an Ubuntu 24.04 node's security setup: AppArmor as the active LSM (`add_apparmor_lsm_options`: `CONFIG_LSM` set to Ubuntu's order, since SELinux and AppArmor are exclusive and the first listed wins), `STRICT_DEVMEM`, and device-mapper thin provisioning (`add_container_storage_options`) for containerd's devmapper snapshotter, which Kata's Firecracker shim needs. Build fails if any mandatory option is missing after `olddefconfig` or `CONFIG_LSM` isn't Ubuntu's. Used for k8s clusters (6.6 LTS).
 - **`security`** — Extends `default` with broad subsystem coverage for vulnerability research (IPsec, io_uring, SCTP, userfaultfd, AppArmor/SELinux, ftrace/kprobes, etc.). AppArmor is the active LSM, as on Ubuntu (before the -r3 kernels a bad `CONFIG_LSM` line left SELinux first). No BTF.
 - **`security-kasan`** — Extends `security` with KASAN memory sanitizer. Requires ~2x memory.
@@ -214,7 +214,7 @@ When to run it: run the full suite (`run` with every profile; two or three at a 
 ## GitHub Release Tags
 
 - `v*` — binary releases (GoReleaser)
-- `kernel-*` — default kernel (6.1 series)
+- `kernel-*` — default kernel (6.18 series; 6.1 before v0.19.1)
 - `k8s-kernel-*` — Kubernetes kernel (6.6 series, BTF/BPF/tracing for Datadog eBPF agents)
 - `security-kernel-*` — security testing kernels (5.10, 5.15, 6.1, 6.6, 6.12, 6.18 LTS series, broad module coverage)
 - `kasan-kernel-*` — KASAN security kernels (same LTS series, memory sanitizer enabled)
