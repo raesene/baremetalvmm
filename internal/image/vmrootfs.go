@@ -1,11 +1,13 @@
 package image
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -131,58 +133,69 @@ func (m *Manager) SnapshotVMRootfs(vmName, vmDir, imageName string) error {
 		return fmt.Errorf("image '%s' already exists. Delete it first or choose a different name", imageName)
 	}
 
-	fmt.Printf("Snapshotting VM '%s' rootfs as image '%s'...\n", vmName, imageName)
-
-	if err := copyFile(srcPath, dstPath); err != nil {
-		os.Remove(dstPath)
-		return fmt.Errorf("failed to copy rootfs: %w", err)
+	unlock, err := m.lockImages("saving image '" + imageName + "'")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if m.ImageExists(imageName) { // created while waiting
+		return fmt.Errorf("image '%s' already exists. Delete it first or choose a different name", imageName)
 	}
 
-	// Run e2fsck before resize to ensure filesystem consistency
-	fsckCmd := exec.Command("e2fsck", "-f", "-y", dstPath)
-	if output, err := fsckCmd.CombinedOutput(); err != nil {
-		// e2fsck returns 1 if it fixed errors, which is fine
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() > 1 {
-			os.Remove(dstPath)
+	fmt.Printf("Snapshotting VM '%s' rootfs as image '%s'...\n", vmName, imageName)
+	if err := writeImage(dstPath, func(tmp string) error {
+		if err := copyFile(srcPath, tmp); err != nil {
+			return fmt.Errorf("failed to copy rootfs: %w", err)
+		}
+		return shrinkRootfs(tmp)
+	}); err != nil {
+		return err
+	}
+
+	info, err := os.Stat(dstPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Snapshot saved as '%s' (%.1f MB)\n", imageName, float64(info.Size())/(1024*1024))
+	fmt.Printf("Use with: vmm create <name> --image %s\n", imageName)
+	return nil
+}
+
+// shrinkRootfs shrinks an ext4 image file and its filesystem as far as its
+// contents allow.
+func shrinkRootfs(path string) error {
+	// resize2fs wants a freshly checked filesystem
+	if output, err := exec.Command("e2fsck", "-f", "-y", path).CombinedOutput(); err != nil {
+		// Exit code 1 means it fixed errors, which is fine
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() > 1 {
 			return fmt.Errorf("filesystem check failed: %w: %s", err, string(output))
 		}
 	}
 
-	// Shrink the filesystem to minimum size
 	fmt.Println("Shrinking image to minimum size...")
-	resizeCmd := exec.Command("resize2fs", "-M", dstPath)
-	if output, err := resizeCmd.CombinedOutput(); err != nil {
-		os.Remove(dstPath)
+	if output, err := exec.Command("resize2fs", "-M", path).CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to shrink filesystem: %w: %s", err, string(output))
 	}
 
-	// Truncate the file to match the shrunk filesystem size
-	// resize2fs -M shrinks the filesystem but not the file
-	blockCountCmd := exec.Command("dumpe2fs", "-h", dstPath)
-	blockCountOutput, err := blockCountCmd.CombinedOutput()
-	if err == nil {
-		var blockCount, blockSize int64
-		for _, line := range strings.Split(string(blockCountOutput), "\n") {
-			if strings.HasPrefix(line, "Block count:") {
-				fmt.Sscanf(strings.TrimPrefix(line, "Block count:"), "%d", &blockCount)
-			}
-			if strings.HasPrefix(line, "Block size:") {
-				fmt.Sscanf(strings.TrimPrefix(line, "Block size:"), "%d", &blockSize)
-			}
-		}
-		if blockCount > 0 && blockSize > 0 {
-			newSize := blockCount * blockSize
-			if err := os.Truncate(dstPath, newSize); err == nil {
-				fmt.Printf("Truncated image file to %d MB\n", newSize/(1024*1024))
-			}
-		}
+	// That shrinks the filesystem but not the file. If this doesn't work the
+	// image is only larger than it needs to be.
+	output, err := exec.Command("dumpe2fs", "-h", path).CombinedOutput()
+	if err != nil {
+		return nil //nolint:nilerr // see above
 	}
-
-	info, _ := os.Stat(dstPath)
-	sizeMB := float64(info.Size()) / (1024 * 1024)
-	fmt.Printf("Snapshot saved as '%s' (%.1f MB)\n", imageName, sizeMB)
-	fmt.Printf("Use with: vmm create <name> --image %s\n", imageName)
-
+	field := func(name string) int64 {
+		for line := range strings.Lines(string(output)) {
+			if value, ok := strings.CutPrefix(line, name+":"); ok {
+				n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+				return n
+			}
+		}
+		return 0
+	}
+	if size := field("Block count") * field("Block size"); size > 0 && os.Truncate(path, size) == nil {
+		fmt.Printf("Truncated image file to %d MB\n", size/(1024*1024))
+	}
 	return nil
 }
 

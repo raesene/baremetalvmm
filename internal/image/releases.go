@@ -116,54 +116,56 @@ func (m *Manager) ListAvailableReleases() ([]AvailableRelease, error) {
 	return m.availableReleases(releases), nil
 }
 
+// releaseSpec is one kind of kernel or rootfs release.
+type releaseSpec struct {
+	prefix    string
+	asset     string
+	localName string
+	typ       string
+	descFn    func(string) string
+}
+
+// defaultSeries is for kernels released for several LTS series: this series gets the
+// spec's local name, the others <local name>-<series>, as their
+// release notes name them.
+var defaultSeries = map[string]string{
+	"security-kernel-": "6.12",
+	"kasan-kernel-":    "6.12",
+}
+
+// releaseSpecs lists the kinds of release vmm can download.
+var releaseSpecs = []releaseSpec{
+	{"kernel-", "vmlinux.bin", DefaultKernelName, "kernel",
+		func(tag string) string { return "General-purpose VM kernel (" + tag + ")" }},
+	{"k8s-kernel-", "k8s-vmlinux.bin", "k8s-kernel", "kernel",
+		func(tag string) string { return "Kubernetes cluster kernel (" + tag + ", Cilium/BPF)" }},
+	{"security-kernel-", "security-vmlinux.bin", "security-kernel", "kernel",
+		func(tag string) string { return "Security testing kernel (" + tag + ", broad module coverage)" }},
+	{"kasan-kernel-", "kasan-vmlinux.bin", "kasan-kernel", "kernel",
+		func(tag string) string { return "KASAN security kernel (" + tag + ", memory sanitizer)" }},
+	{"nested-kernel-", "nested-vmlinux.bin", "nested-kernel", "kernel",
+		func(tag string) string { return "Nested virtualization kernel (" + tag + ", KVM)" }},
+	{"cifs-vuln-kernel-", "cifs-vuln-vmlinux.bin", "cifs-vuln-kernel", "kernel",
+		func(tag string) string { return "CIFS vuln testing kernel (" + tag + ", CVE-2026-46243)" }},
+	{"rootfs-", "rootfs.ext4.gz", "rootfs", "rootfs",
+		func(tag string) string { return "Ubuntu 24.04 base rootfs (" + tag + ")" }},
+	{"k8s-rootfs-", "k8s-rootfs.ext4.gz", "", "rootfs",
+		func(tag string) string { return "Kubernetes rootfs (" + tag + ", kubeadm/containerd)" }},
+	{"security-rootfs-", "security-rootfs.ext4.gz", "security-rootfs", "rootfs",
+		func(_ string) string { return "Security rootfs (Ubuntu 26.04, container/K8s tools)" }},
+	{"dev-rootfs-", "dev-rootfs.ext4.gz", "dev-rootfs", "rootfs",
+		func(_ string) string { return "Dev rootfs (Ubuntu 26.04, development tools)" }},
+}
+
 // availableReleases picks the newest downloadable release of each kernel
 // and rootfs (each k8s minor version for k8s rootfs) and compares it with
 // the local copy.
 func (m *Manager) availableReleases(releases []ghRelease) []AvailableRelease {
-	type releaseSpec struct {
-		prefix    string
-		asset     string
-		localName string
-		typ       string
-		descFn    func(string) string
-	}
-
-	// Kernels released for several LTS series: this series gets the
-	// spec's local name, the others <local name>-<series>, as their
-	// release notes name them.
-	defaultSeries := map[string]string{
-		"security-kernel-": "6.12",
-		"kasan-kernel-":    "6.12",
-	}
-
-	specs := []releaseSpec{
-		{"kernel-", "vmlinux.bin", DefaultKernelName, "kernel",
-			func(tag string) string { return "General-purpose VM kernel (" + tag + ")" }},
-		{"k8s-kernel-", "k8s-vmlinux.bin", "k8s-kernel", "kernel",
-			func(tag string) string { return "Kubernetes cluster kernel (" + tag + ", Cilium/BPF)" }},
-		{"security-kernel-", "security-vmlinux.bin", "security-kernel", "kernel",
-			func(tag string) string { return "Security testing kernel (" + tag + ", broad module coverage)" }},
-		{"kasan-kernel-", "kasan-vmlinux.bin", "kasan-kernel", "kernel",
-			func(tag string) string { return "KASAN security kernel (" + tag + ", memory sanitizer)" }},
-		{"nested-kernel-", "nested-vmlinux.bin", "nested-kernel", "kernel",
-			func(tag string) string { return "Nested virtualization kernel (" + tag + ", KVM)" }},
-		{"cifs-vuln-kernel-", "cifs-vuln-vmlinux.bin", "cifs-vuln-kernel", "kernel",
-			func(tag string) string { return "CIFS vuln testing kernel (" + tag + ", CVE-2026-46243)" }},
-		{"rootfs-", "rootfs.ext4.gz", "rootfs", "rootfs",
-			func(tag string) string { return "Ubuntu 24.04 base rootfs (" + tag + ")" }},
-		{"k8s-rootfs-", "k8s-rootfs.ext4.gz", "", "rootfs",
-			func(tag string) string { return "Kubernetes rootfs (" + tag + ", kubeadm/containerd)" }},
-		{"security-rootfs-", "security-rootfs.ext4.gz", "security-rootfs", "rootfs",
-			func(_ string) string { return "Security rootfs (Ubuntu 26.04, container/K8s tools)" }},
-		{"dev-rootfs-", "dev-rootfs.ext4.gz", "dev-rootfs", "rootfs",
-			func(_ string) string { return "Dev rootfs (Ubuntu 26.04, development tools)" }},
-	}
-
 	seen := make(map[string]bool)
 	var result []AvailableRelease
 
 	for _, rel := range releases {
-		for _, spec := range specs {
+		for _, spec := range releaseSpecs {
 			if !strings.HasPrefix(rel.TagName, spec.prefix) {
 				continue
 			}

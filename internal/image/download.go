@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,370 +16,219 @@ import (
 	"github.com/raesene/baremetalvmm/internal/filelock"
 )
 
+// errChecksumMismatch means a download isn't what was published.
+var errChecksumMismatch = errors.New("checksum mismatch")
+
 // EnsureDefaultImages downloads default kernel and rootfs if not present
 func (m *Manager) EnsureDefaultImages() error {
-	missing := func() bool {
-		_, kernelErr := os.Stat(m.GetDefaultKernelPath())
-		_, rootfsErr := os.Stat(m.GetDefaultRootfsPath())
-		return os.IsNotExist(kernelErr) || os.IsNotExist(rootfsErr)
-	}
-	if !missing() {
+	kernelPath, rootfsPath := m.GetDefaultKernelPath(), m.GetDefaultRootfsPath()
+	if fileExists(kernelPath) && fileExists(rootfsPath) {
 		return nil
 	}
-	unlock, err := m.lockDownloads()
+	unlock, err := m.lockImages("downloading the default images")
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return m.downloadDefaultImages()
+
+	// Whoever had the lock may have downloaded them
+	if !fileExists(kernelPath) {
+		if err := downloadDefaultKernel(kernelPath); err != nil {
+			return fmt.Errorf("failed to download kernel: %w", err)
+		}
+	}
+	if !fileExists(rootfsPath) {
+		if err := downloadDefaultRootfs(rootfsPath); err != nil {
+			return fmt.Errorf("failed to download rootfs: %w", err)
+		}
+	}
+	return nil
 }
 
-// lockDownloads makes downloads take turns. Two of the same image would write
-// to the same temporary file, and the second usually finds it already there.
-func (m *Manager) lockDownloads() (unlock func(), err error) {
-	return filelock.Acquire(filepath.Join(m.KernelDir, ".download.lock"), "downloading an image", 30*time.Minute, func(holder string) {
-		fmt.Printf("Waiting for another download: %s\n", holder)
+func downloadDefaultKernel(dest string) error {
+	fmt.Println("Downloading default kernel...")
+	url := latestAssetURL("kernel-", DefaultKernelName)
+	if url != "" {
+		fmt.Println("  Found kernel in GitHub releases")
+	} else {
+		fmt.Println("  GitHub releases unavailable, using fallback URL")
+		url = FallbackKernelURL
+	}
+	if err := download(url, dest, false); err != nil {
+		return err
+	}
+	fmt.Println("Kernel downloaded successfully")
+	return nil
+}
+
+func downloadDefaultRootfs(dest string) error {
+	fmt.Println("Downloading default rootfs (this may take a while)...")
+	url := latestAssetURL("rootfs-", "rootfs.ext4.gz")
+	var err error
+	if url != "" {
+		fmt.Println("  Found rootfs in GitHub releases")
+		err = download(url, dest, true)
+		// The fallback has no checksum, so it is no answer to a bad one
+		if errors.Is(err, errChecksumMismatch) {
+			return err
+		}
+		if err != nil {
+			fmt.Printf("  GitHub download failed (%v)\n", err)
+		}
+	}
+	if url == "" || err != nil {
+		fmt.Println("  Using fallback URL")
+		if err := download(FallbackRootfsURL, dest, false); err != nil {
+			return err
+		}
+	}
+	fmt.Println("Rootfs downloaded successfully")
+	return nil
+}
+
+// DownloadKernelFromRelease downloads a kernel from a GitHub release URL,
+// replacing any local one of that name once it is complete and verified.
+func (m *Manager) DownloadKernelFromRelease(url, localName string) error {
+	return m.downloadRelease(url, filepath.Join(m.KernelDir, localName), false)
+}
+
+// DownloadRootfsFromRelease downloads a gzipped rootfs from a GitHub release
+// URL, replacing any local one of that name once it is complete and verified.
+func (m *Manager) DownloadRootfsFromRelease(url, localName string) error {
+	return m.downloadRelease(url, m.GetImagePath(localName), true)
+}
+
+func (m *Manager) downloadRelease(url, dest string, gzipped bool) error {
+	unlock, err := m.lockImages("downloading " + filepath.Base(dest))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return download(url, dest, gzipped)
+}
+
+// lockImages makes everything that adds a kernel or image take turns: two
+// writing the same one would share a temporary file, and the second usually
+// finds it already there. A VM's lock may be held meanwhile, but none taken.
+func (m *Manager) lockImages(op string) (unlock func(), err error) {
+	return filelock.Acquire(filepath.Join(m.KernelDir, ".images.lock"), op, 30*time.Minute, func(holder string) {
+		fmt.Printf("Waiting for another image operation: %s\n", holder)
 	})
 }
 
-// downloadDefaultImages downloads those of the default images still missing.
-func (m *Manager) downloadDefaultImages() error {
-	kernelPath := filepath.Join(m.KernelDir, DefaultKernelName)
-	rootfsPath := filepath.Join(m.RootfsDir, DefaultRootfsName)
-
-	// Download kernel if not exists
-	if _, err := os.Stat(kernelPath); os.IsNotExist(err) {
-		fmt.Println("Downloading default kernel...")
-
-		// Try GitHub releases first, fall back to static URL
-		kernelURL := latestAssetURL("kernel-", DefaultKernelName)
-		if kernelURL != "" {
-			fmt.Println("  Found kernel in GitHub releases")
-		} else {
-			fmt.Println("  GitHub releases unavailable, using fallback URL")
-			kernelURL = FallbackKernelURL
-		}
-
-		// Try to fetch checksum (best-effort)
-		expectedHash, checksumErr := m.fetchChecksum(kernelURL)
-
-		if err := m.downloadFile(kernelURL, kernelPath); err != nil {
-			return fmt.Errorf("failed to download kernel: %w", err)
-		}
-
-		if checksumErr != nil {
-			fmt.Println("  Warning: no checksum file available, skipping integrity verification")
-		} else {
-			if err := verifyFileChecksum(kernelPath, expectedHash); err != nil {
-				os.Remove(kernelPath)
-				return fmt.Errorf("kernel download integrity check failed: %w", err)
-			}
-			fmt.Println("  Checksum verified")
-		}
-
-		fmt.Println("Kernel downloaded successfully")
+// writeImage creates or replaces the file at dest with what fill writes to
+// the path it is given, a hidden file beside it. A fill that fails or is
+// interrupted leaves dest as it was.
+func writeImage(dest string, fill func(tmp string) error) error {
+	dir, name := filepath.Split(dest)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create image directory: %w", err)
 	}
-
-	// Download rootfs if not exists
-	if _, err := os.Stat(rootfsPath); os.IsNotExist(err) {
-		fmt.Println("Downloading default rootfs (this may take a while)...")
-
-		// Try GitHub releases first (gzipped), fall back to S3 URL
-		rootfsURL := latestAssetURL("rootfs-", "rootfs.ext4.gz")
-		if rootfsURL != "" {
-			fmt.Println("  Found rootfs in GitHub releases")
-
-			// Try to fetch checksum (best-effort)
-			expectedHash, checksumErr := m.fetchChecksum(rootfsURL)
-
-			if checksumErr != nil {
-				// No checksum, download without verification
-				if err := m.downloadAndDecompressGzip(rootfsURL, rootfsPath); err != nil {
-					fmt.Printf("  GitHub download failed (%v), trying fallback URL\n", err)
-					rootfsURL = ""
-				} else {
-					fmt.Println("  Warning: no checksum file available, skipping integrity verification")
-				}
-			} else {
-				// Checksum available, download with verification
-				if err := m.downloadAndDecompressGzipVerified(rootfsURL, rootfsPath, expectedHash); err != nil {
-					fmt.Printf("  GitHub download failed (%v), trying fallback URL\n", err)
-					rootfsURL = ""
-				} else {
-					fmt.Println("  Checksum verified")
-				}
-			}
-		}
-
-		if rootfsURL == "" {
-			fmt.Println("  Using fallback URL")
-			if err := m.downloadFile(FallbackRootfsURL, rootfsPath); err != nil {
-				return fmt.Errorf("failed to download rootfs: %w", err)
-			}
-		}
-
-		fmt.Println("Rootfs downloaded successfully")
+	tmp := filepath.Join(dir, "."+name+".tmp")
+	defer os.Remove(tmp) // gone already if it succeeded
+	os.Remove(tmp)       // left by an interrupted one
+	if err := fill(tmp); err != nil {
+		return err
 	}
-
-	return nil
+	return os.Rename(tmp, dest)
 }
 
-// DownloadKernelFromRelease downloads a kernel from a GitHub release URL
-// and verifies its SHA256 checksum if a .sha256 file is available.
-func (m *Manager) DownloadKernelFromRelease(url, localName string) error {
-	destPath := filepath.Join(m.KernelDir, localName)
-	if err := os.MkdirAll(m.KernelDir, 0755); err != nil {
-		return fmt.Errorf("failed to create kernel directory: %w", err)
-	}
-	unlock, err := m.lockDownloads()
+// download fetches url to dest, decompressing it if gzipped. It must match
+// its published checksum, if it has one, before dest is touched.
+func download(url, dest string, gzipped bool) error {
+	want, err := fetchChecksum(url)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to get checksum: %w", err)
 	}
-	defer unlock()
-
-	// Try to fetch checksum (best-effort for old releases)
-	expectedHash, checksumErr := m.fetchChecksum(url)
-
-	if err := m.downloadFile(url, destPath); err != nil {
-		return err
-	}
-
-	if checksumErr != nil {
-		fmt.Println("  Warning: no checksum file available, skipping integrity verification")
-	} else {
-		if err := verifyFileChecksum(destPath, expectedHash); err != nil {
-			os.Remove(destPath)
-			return fmt.Errorf("kernel download integrity check failed: %w", err)
-		}
-		fmt.Println("  Checksum verified")
-	}
-
-	return nil
-}
-
-// DownloadRootfsFromRelease downloads a rootfs from a GitHub release URL (gzipped)
-// and verifies its SHA256 checksum if a .sha256 file is available.
-// The checksum covers the compressed (.gz) data, not the decompressed content.
-func (m *Manager) DownloadRootfsFromRelease(url, localName string) error {
-	destPath := filepath.Join(m.RootfsDir, localName+".ext4")
-	if err := os.MkdirAll(m.RootfsDir, 0755); err != nil {
-		return fmt.Errorf("failed to create rootfs directory: %w", err)
-	}
-	unlock, err := m.lockDownloads()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	// Try to fetch checksum (best-effort for old releases)
-	expectedHash, checksumErr := m.fetchChecksum(url)
-
-	if checksumErr != nil {
-		// No checksum available, download without verification
-		if err := m.downloadAndDecompressGzip(url, destPath); err != nil {
+	err = writeImage(dest, func(tmp string) error {
+		got, err := fetch(url, tmp, gzipped)
+		if err != nil {
 			return err
 		}
+		if want != "" && !strings.EqualFold(got, want) {
+			return fmt.Errorf("%w: expected %s, got %s", errChecksumMismatch, want, got)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if want == "" {
 		fmt.Println("  Warning: no checksum file available, skipping integrity verification")
 	} else {
-		// Checksum available, verify the compressed stream
-		if err := m.downloadAndDecompressGzipVerified(url, destPath, expectedHash); err != nil {
-			return err
-		}
 		fmt.Println("  Checksum verified")
 	}
-
 	return nil
 }
 
-// downloadFile downloads a file from URL to the specified path
-func (m *Manager) downloadFile(url, destPath string) error {
-	// Ensure directory exists
-	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	// Create temp file
-	tmpPath := destPath + ".tmp"
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	// Download
+// fetch downloads url to path, decompressing it if gzipped, and returns the
+// SHA256 hash of what was downloaded, before decompression.
+func fetch(url, path string, gzipped bool) (string, error) {
 	resp, err := http.Get(url)
-	if err != nil {
-		os.Remove(tmpPath)
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		os.Remove(tmpPath)
-		return fmt.Errorf("bad status: %s", resp.Status)
-	}
-
-	// Copy with progress (simple version)
-	_, err = io.Copy(out, resp.Body)
-	if err != nil {
-		os.Remove(tmpPath)
-		return err
-	}
-
-	// Rename to final path
-	return os.Rename(tmpPath, destPath)
-}
-
-// downloadAndDecompressGzip downloads a gzipped file and decompresses it to destPath
-func (m *Manager) downloadAndDecompressGzip(url, destPath string) error {
-	// Ensure directory exists
-	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	// Create temp file
-	tmpPath := destPath + ".tmp"
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		out.Close()
-		os.Remove(tmpPath) // Clean up temp file on error
-	}()
-
-	// Download
-	resp, err := http.Get(url)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bad status: %s", resp.Status)
-	}
-
-	// Decompress gzip stream
-	gzReader, err := gzip.NewReader(resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to create gzip reader: %w", err)
-	}
-	defer gzReader.Close()
-
-	if _, err := io.Copy(out, gzReader); err != nil {
-		return fmt.Errorf("failed to decompress: %w", err)
-	}
-
-	out.Close()
-
-	// Rename to final path
-	return os.Rename(tmpPath, destPath)
-}
-
-// downloadAndDecompressGzipVerified downloads a gzipped file, decompresses it,
-// and verifies the SHA256 checksum of the compressed stream matches expectedHash.
-func (m *Manager) downloadAndDecompressGzipVerified(url, destPath, expectedHash string) error {
-	// Ensure directory exists
-	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	// Create temp file
-	tmpPath := destPath + ".tmp"
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		out.Close()
-		os.Remove(tmpPath) // Clean up temp file on error
-	}()
-
-	// Download
-	resp, err := http.Get(url)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bad status: %s", resp.Status)
-	}
-
-	// Hash the compressed stream using TeeReader
-	hasher := sha256.New()
-	compressedReader := io.TeeReader(resp.Body, hasher)
-
-	// Decompress gzip stream from the tee reader
-	gzReader, err := gzip.NewReader(compressedReader)
-	if err != nil {
-		return fmt.Errorf("failed to create gzip reader: %w", err)
-	}
-	defer gzReader.Close()
-
-	if _, err := io.Copy(out, gzReader); err != nil {
-		return fmt.Errorf("failed to decompress: %w", err)
-	}
-
-	// Verify checksum of the compressed data
-	actualHash := hex.EncodeToString(hasher.Sum(nil))
-	if actualHash != expectedHash {
-		return fmt.Errorf("checksum mismatch: expected %s, got %s", expectedHash, actualHash)
-	}
-
-	out.Close()
-
-	// Rename to final path
-	return os.Rename(tmpPath, destPath)
-}
-
-// fetchChecksum tries to download a .sha256 checksum file for the given asset URL.
-// Returns the hex-encoded SHA256 hash string, or an error if the checksum file
-// is not available or cannot be parsed. Missing checksum files (HTTP 404) are
-// expected for older releases and should be handled gracefully by callers.
-func (m *Manager) fetchChecksum(assetURL string) (string, error) {
-	checksumURL := assetURL + ".sha256"
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(checksumURL)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("checksum file not found (HTTP %d)", resp.StatusCode)
+		return "", fmt.Errorf("bad status: %s", resp.Status)
+	}
+
+	hasher := sha256.New()
+	body := io.TeeReader(resp.Body, hasher)
+	content := body
+	if gzipped {
+		gz, err := gzip.NewReader(body)
+		if err != nil {
+			return "", fmt.Errorf("failed to create gzip reader: %w", err)
+		}
+		defer gz.Close()
+		content = gz
+	}
+
+	out, err := os.Create(path)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, content); err != nil {
+		out.Close()
+		return "", fmt.Errorf("download failed: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// fetchChecksum returns the hex SHA256 hash published beside an asset as
+// <url>.sha256, or "" if there is none, as for older releases. Failing to
+// find out is an error, so a download is never left unverified by accident.
+func fetchChecksum(assetURL string) (string, error) {
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(assetURL + ".sha256")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusForbidden: // S3 can answer 403 for a missing file
+		return "", nil
+	default:
+		return "", fmt.Errorf("bad status: %s", resp.Status)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 256))
 	if err != nil {
 		return "", err
 	}
 	// Format: "<hash>  <filename>\n"
-	parts := strings.Fields(strings.TrimSpace(string(data)))
+	parts := strings.Fields(string(data))
 	if len(parts) == 0 {
-		return "", fmt.Errorf("empty checksum file")
+		return "", errors.New("empty checksum file")
 	}
 	return parts[0], nil
 }
 
-// verifyFileChecksum computes the SHA256 hash of the file at path and compares
-// it against the expected hex-encoded hash. Returns an error on mismatch.
-func verifyFileChecksum(path, expected string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("failed to open file for checksum verification: %w", err)
-	}
-	defer f.Close()
-
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, f); err != nil {
-		return fmt.Errorf("failed to compute checksum: %w", err)
-	}
-
-	actual := hex.EncodeToString(hasher.Sum(nil))
-	if actual != expected {
-		return fmt.Errorf("checksum mismatch: expected %s, got %s", expected, actual)
-	}
-	return nil
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

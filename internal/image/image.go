@@ -217,7 +217,7 @@ func (m *Manager) ListRootfsWithInfo() ([]RootfsInfo, error) {
 
 	var images []RootfsInfo
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
 

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -35,7 +36,12 @@ func (m *Manager) ImportKernel(srcPath, name string, force bool) error {
 
 	// Copy the kernel
 	fmt.Printf("Importing kernel '%s' from %s...\n", name, srcPath)
-	if err := copyFile(srcPath, destPath); err != nil {
+	unlock, err := m.lockImages("importing kernel '" + name + "'")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := writeImage(destPath, func(tmp string) error { return copyFile(srcPath, tmp) }); err != nil {
 		return fmt.Errorf("failed to copy kernel: %w", err)
 	}
 
@@ -58,7 +64,7 @@ func validateKernelBinary(path string) error {
 	if err != nil {
 		return fmt.Errorf("not a valid ELF binary: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	// Check that it's an executable
 	if f.Type != elf.ET_EXEC {
@@ -104,7 +110,9 @@ func (m *Manager) ImportDockerImage(dockerImage, imageName string, sizeMB int) e
 	if err != nil {
 		return fmt.Errorf("failed to create temp directory: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	// Not RemoveAll: the host's /dev is mounted in here for a while, and if
+	// that couldn't be unmounted its contents must survive this
+	defer exec.Command("rm", "-rf", "--one-file-system", tmpDir).Run()
 
 	exportDir := filepath.Join(tmpDir, "rootfs")
 	if err := os.MkdirAll(exportDir, 0755); err != nil {
@@ -139,22 +147,30 @@ func (m *Manager) ImportDockerImage(dockerImage, imageName string, sizeMB int) e
 	if err := tarCmd.Wait(); err != nil {
 		return fmt.Errorf("failed to extract export: %w", err)
 	}
-	exportRoot, err := os.OpenRoot(exportDir)
+	root, err := os.OpenRoot(exportDir)
 	if err != nil {
 		return fmt.Errorf("failed to open export: %w", err)
 	}
-	removeContainerMarkers(exportRoot)
-	_ = exportRoot.Close()
+	defer func() { _ = root.Close() }()
+	removeContainerMarkers(root)
 
 	// Step 2: Install systemd and SSH if not present
 	fmt.Println("  Configuring rootfs for Firecracker...")
-	if err := configureRootfsForFirecracker(exportDir); err != nil {
+	if err := configureRootfsForFirecracker(root); err != nil {
 		return fmt.Errorf("failed to configure rootfs: %w", err)
 	}
 
 	// Step 3: Create the ext4 image
 	fmt.Printf("  Creating %dMB ext4 image...\n", sizeMB)
-	if err := createExt4Image(destPath, exportDir, sizeMB); err != nil {
+	unlock, err := m.lockImages("importing image '" + imageName + "'")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if m.ImageExists(imageName) { // created while this was working
+		return fmt.Errorf("image '%s' already exists at %s", imageName, destPath)
+	}
+	if err := writeImage(destPath, func(tmp string) error { return createExt4Image(tmp, exportDir, sizeMB) }); err != nil {
 		return fmt.Errorf("failed to create ext4 image: %w", err)
 	}
 
@@ -163,118 +179,92 @@ func (m *Manager) ImportDockerImage(dockerImage, imageName string, sizeMB int) e
 	return nil
 }
 
-// configureRootfsForFirecracker prepares a rootfs for Firecracker boot
-func configureRootfsForFirecracker(rootfsDir string) error {
-	// Check if this looks like a Debian/Ubuntu system
-	if _, err := os.Stat(filepath.Join(rootfsDir, "etc", "debian_version")); err != nil {
-		if _, err := os.Stat(filepath.Join(rootfsDir, "etc", "apt")); err != nil {
-			return fmt.Errorf("only Debian/Ubuntu-based images are currently supported")
+// configureRootfsForFirecracker prepares a container's filesystem at root to
+// boot as a VM. It runs the image's own apt-get as root, so importing an image
+// means trusting it. Its files are still only written through root, since a
+// symlink to an absolute path would otherwise lead to the host's file.
+func configureRootfsForFirecracker(root *os.Root) error {
+	if _, err := root.Stat("etc/debian_version"); err != nil {
+		if _, err := root.Stat("etc/apt"); err != nil {
+			return errors.New("only Debian/Ubuntu-based images are currently supported")
+		}
+	}
+	if err := installGuestPackages(root); err != nil {
+		return err
+	}
+	return configureGuest(root)
+}
+
+// installGuestPackages installs what a VM needs and a container image lacks.
+func installGuestPackages(root *os.Root) error {
+	for _, dir := range []string{"dev", "dev/pts", "proc", "sys", "run", "tmp", "var/run", "var/log"} {
+		// Often there, and var/run is usually a link to /run
+		if _, err := root.Lstat(dir); err == nil {
+			continue
+		}
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("failed to create %s: %w", dir, err)
 		}
 	}
 
-	// Create necessary directories
-	dirs := []string{
-		"dev", "proc", "sys", "run", "tmp",
-		"var/run", "var/log",
-	}
-	for _, dir := range dirs {
-		os.MkdirAll(filepath.Join(rootfsDir, dir), 0755)
-	}
-
-	// Mount required filesystems for chroot
-	mounts := []struct {
-		source string
-		target string
-		fstype string
-		flags  string
+	var mounted []string
+	defer func() {
+		for _, target := range slices.Backward(mounted) {
+			exec.Command("umount", "-l", target).Run()
+		}
+	}()
+	for _, m := range []struct {
+		dir  string
+		args []string
 	}{
-		{"/dev", filepath.Join(rootfsDir, "dev"), "", "--bind"},
-		{"/dev/pts", filepath.Join(rootfsDir, "dev", "pts"), "", "--bind"},
-		{"/proc", filepath.Join(rootfsDir, "proc"), "proc", ""},
-		{"/sys", filepath.Join(rootfsDir, "sys"), "sysfs", ""},
-	}
-
-	// Ensure dev/pts exists
-	os.MkdirAll(filepath.Join(rootfsDir, "dev", "pts"), 0755)
-
-	var mountedPaths []string
-	cleanup := func() {
-		// Unmount in reverse order
-		for i := len(mountedPaths) - 1; i >= 0; i-- {
-			exec.Command("umount", "-l", mountedPaths[i]).Run()
+		{"dev", []string{"--bind", "/dev"}},
+		{"dev/pts", []string{"--bind", "/dev/pts"}},
+		{"proc", []string{"-t", "proc", "proc"}},
+		{"sys", []string{"-t", "sysfs", "sysfs"}},
+	} {
+		// mount would follow a symlink onto the host's directory
+		if fi, err := root.Lstat(m.dir); err != nil || !fi.IsDir() {
+			return fmt.Errorf("/%s in the image is not a directory", m.dir)
 		}
-	}
-	defer cleanup()
-
-	for _, m := range mounts {
-		var cmd *exec.Cmd
-		if m.flags == "--bind" {
-			cmd = exec.Command("mount", "--bind", m.source, m.target)
-		} else {
-			cmd = exec.Command("mount", "-t", m.fstype, m.fstype, m.target)
+		target := filepath.Join(root.Name(), m.dir)
+		if output, err := exec.Command("mount", append(m.args, target)...).CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to mount %s: %w: %s", target, err, output)
 		}
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("failed to mount %s: %w", m.target, err)
-		}
-		mountedPaths = append(mountedPaths, m.target)
+		mounted = append(mounted, target)
 	}
 
-	// Copy resolv.conf for DNS during package installation
-	resolvConf := filepath.Join(rootfsDir, "etc", "resolv.conf")
-	os.Remove(resolvConf) // Remove if it's a symlink
-	if err := copyFile("/etc/resolv.conf", resolvConf); err != nil {
-		// Create a basic one if copy fails
-		os.WriteFile(resolvConf, []byte("nameserver 8.8.8.8\n"), 0644)
+	// DNS for the package installation
+	resolvConf, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil {
+		resolvConf = []byte("nameserver 8.8.8.8\n")
+	}
+	_ = root.Remove("etc/resolv.conf") // often a symlink
+	if err := writeGuestFile(root, "etc/resolv.conf", resolvConf, 0644); err != nil {
+		return fmt.Errorf("failed to write resolv.conf: %w", err)
 	}
 
-	// Update package lists and install required packages
 	fmt.Println("  Installing systemd and openssh-server (this may take a while)...")
-
-	// Set DEBIAN_FRONTEND to avoid interactive prompts
-	env := []string{
-		"DEBIAN_FRONTEND=noninteractive",
-		"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+	apt := func(args ...string) error {
+		cmd := exec.Command("chroot", append([]string{root.Name(), "apt-get"}, args...)...)
+		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive", "PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
 	}
-
-	// Run apt-get update
-	updateCmd := exec.Command("chroot", rootfsDir, "apt-get", "update", "-qq")
-	updateCmd.Env = append(os.Environ(), env...)
-	updateCmd.Stdout = os.Stdout
-	updateCmd.Stderr = os.Stderr
-	if err := updateCmd.Run(); err != nil {
+	if err := apt("update", "-qq"); err != nil {
 		return fmt.Errorf("apt-get update failed: %w", err)
 	}
-
-	// Install systemd, openssh-server, and essential networking tools
-	packages := []string{
-		"systemd",
-		"systemd-sysv",
-		"openssh-server",
-		"iproute2",
-		"iputils-ping",
-		"dbus",
-	}
-
-	installCmd := exec.Command("chroot", rootfsDir, "apt-get", "install", "-qq", "-y", "--no-install-recommends")
-	installCmd.Args = append(installCmd.Args, packages...)
-	installCmd.Env = append(os.Environ(), env...)
-	installCmd.Stdout = os.Stdout
-	installCmd.Stderr = os.Stderr
-	if err := installCmd.Run(); err != nil {
+	if err := apt("install", "-qq", "-y", "--no-install-recommends",
+		"systemd", "systemd-sysv", "openssh-server", "iproute2", "iputils-ping", "dbus"); err != nil {
 		return fmt.Errorf("apt-get install failed: %w", err)
 	}
+	// Only to make the image smaller
+	_ = apt("clean")
+	_ = root.RemoveAll("var/lib/apt/lists")
+	return nil
+}
 
-	// Clean up apt cache to reduce image size
-	cleanCmd := exec.Command("chroot", rootfsDir, "apt-get", "clean")
-	cleanCmd.Env = append(os.Environ(), env...)
-	cleanCmd.Run()
-
-	// Remove apt lists to save space
-	os.RemoveAll(filepath.Join(rootfsDir, "var", "lib", "apt", "lists"))
-
-	// Configure systemd for Firecracker
-	// Enable serial console on ttyS0
-	serialConf := `[Unit]
+const serialConsoleUnit = `[Unit]
 Description=Serial Console on ttyS0
 After=systemd-user-sessions.service
 
@@ -291,121 +281,114 @@ TTYVHangup=yes
 [Install]
 WantedBy=multi-user.target
 `
-	serialServicePath := filepath.Join(rootfsDir, "etc", "systemd", "system", "serial-getty@ttyS0.service")
-	os.MkdirAll(filepath.Dir(serialServicePath), 0755)
-	os.WriteFile(serialServicePath, []byte(serialConf), 0644)
 
-	// Enable the serial console service
-	wantsDir := filepath.Join(rootfsDir, "etc", "systemd", "system", "multi-user.target.wants")
-	os.MkdirAll(wantsDir, 0755)
-	os.Symlink("/etc/systemd/system/serial-getty@ttyS0.service",
-		filepath.Join(wantsDir, "serial-getty@ttyS0.service"))
-
-	// Enable SSH service
-	sshWantsDir := filepath.Join(rootfsDir, "etc", "systemd", "system", "sshd.service.wants")
-	os.MkdirAll(sshWantsDir, 0755)
-	// SSH might be named ssh or sshd depending on the distro
-	sshServiceLink := filepath.Join(wantsDir, "ssh.service")
-	if _, err := os.Stat(filepath.Join(rootfsDir, "lib", "systemd", "system", "ssh.service")); err == nil {
-		os.Symlink("/lib/systemd/system/ssh.service", sshServiceLink)
-	} else {
-		os.Symlink("/lib/systemd/system/sshd.service", sshServiceLink)
-	}
-
-	// Configure SSH to allow root login with keys
-	sshdConfig := filepath.Join(rootfsDir, "etc", "ssh", "sshd_config")
-	if data, err := os.ReadFile(sshdConfig); err == nil {
-		content := string(data)
-		// Ensure PermitRootLogin is set to prohibit-password (key-only)
-		if !strings.Contains(content, "PermitRootLogin") {
-			content += "\nPermitRootLogin prohibit-password\n"
-		} else {
-			content = strings.ReplaceAll(content, "PermitRootLogin no", "PermitRootLogin prohibit-password")
-			content = strings.ReplaceAll(content, "#PermitRootLogin", "PermitRootLogin")
-		}
-		os.WriteFile(sshdConfig, []byte(content), 0644)
-	}
-
-	// Create /etc/fstab
-	fstab := `# /etc/fstab - VMM generated
-/dev/vda / ext4 defaults 0 1
-`
-	os.WriteFile(filepath.Join(rootfsDir, "etc", "fstab"), []byte(fstab), 0644)
-
-	// Set hostname
-	os.WriteFile(filepath.Join(rootfsDir, "etc", "hostname"), []byte("vmm-guest\n"), 0644)
-
-	// Configure networking - let kernel ip= parameter handle it, but ensure interface comes up
-	// Create a simple network configuration that works with the kernel ip= parameter
-	networkConf := `[Match]
+// guestNetworkConf only brings eth0 up: the kernel's ip= parameter sets its
+// address.
+const guestNetworkConf = `[Match]
 Name=eth0
 
 [Network]
 DHCP=no
 `
-	networkDir := filepath.Join(rootfsDir, "etc", "systemd", "network")
-	os.MkdirAll(networkDir, 0755)
-	os.WriteFile(filepath.Join(networkDir, "10-eth0.network"), []byte(networkConf), 0644)
 
-	// Enable systemd-networkd
-	os.Symlink("/lib/systemd/system/systemd-networkd.service",
-		filepath.Join(wantsDir, "systemd-networkd.service"))
-
-	// Set root password to empty (will use SSH keys)
-	// This is done by setting the password field to empty in /etc/shadow
-	shadowPath := filepath.Join(rootfsDir, "etc", "shadow")
-	if data, err := os.ReadFile(shadowPath); err == nil {
-		lines := strings.Split(string(data), "\n")
-		for i, line := range lines {
-			if strings.HasPrefix(line, "root:") {
-				parts := strings.SplitN(line, ":", 3)
-				if len(parts) >= 3 {
-					// Set password to '*' (locked but allows SSH key login)
-					lines[i] = "root:*:" + parts[2]
-				}
-			}
+// configureGuest sets up the console, SSH, network and root account of the
+// filesystem at root.
+func configureGuest(root *os.Root) error {
+	if err := installUnit(root, "serial-getty@ttyS0.service", serialConsoleUnit, true); err != nil {
+		return err
+	}
+	// SSH might be named ssh or sshd depending on the distro
+	ssh := "sshd.service"
+	if _, err := root.Stat("lib/systemd/system/ssh.service"); err == nil {
+		ssh = "ssh.service"
+	}
+	for link, unit := range map[string]string{"ssh.service": ssh, "systemd-networkd.service": "systemd-networkd.service"} {
+		// Installing the package usually enabled it already
+		err := root.Symlink("/lib/systemd/system/"+unit, "etc/systemd/system/multi-user.target.wants/"+link)
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("failed to enable %s: %w", unit, err)
 		}
-		os.WriteFile(shadowPath, []byte(strings.Join(lines, "\n")), 0640)
 	}
 
+	if err := root.MkdirAll("etc/systemd/network", 0755); err != nil {
+		return fmt.Errorf("failed to create network configuration: %w", err)
+	}
+	for name, content := range map[string]string{
+		"etc/fstab":                           "# /etc/fstab - VMM generated\n/dev/vda / ext4 defaults 0 1\n",
+		"etc/hostname":                        "vmm-guest\n",
+		"etc/systemd/network/10-eth0.network": guestNetworkConf,
+	} {
+		if err := writeGuestFile(root, name, []byte(content), 0644); err != nil {
+			return fmt.Errorf("failed to write %s: %w", name, err)
+		}
+	}
+	if err := editGuestFile(root, "etc/ssh/sshd_config", permitRootKeys); err != nil {
+		return err
+	}
+	return editGuestFile(root, "etc/shadow", lockRootPassword)
+}
+
+// editGuestFile changes a guest file, if it exists, keeping its permissions.
+func editGuestFile(root *os.Root, name string, edit func(string) string) error {
+	data, err := readGuestFile(root, name)
+	if err == nil && data != nil {
+		err = writeGuestFile(root, name, []byte(edit(string(data))), 0600)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to edit %s: %w", name, err)
+	}
 	return nil
 }
 
+// permitRootKeys makes an sshd_config allow root to log in with a key only.
+func permitRootKeys(conf string) string {
+	if !strings.Contains(conf, "PermitRootLogin") {
+		return conf + "\nPermitRootLogin prohibit-password\n"
+	}
+	conf = strings.ReplaceAll(conf, "PermitRootLogin no", "PermitRootLogin prohibit-password")
+	return strings.ReplaceAll(conf, "#PermitRootLogin", "PermitRootLogin")
+}
+
+// lockRootPassword sets root's password in /etc/shadow to '*', which none
+// matches but which still allows logins with an SSH key.
+func lockRootPassword(shadow string) string {
+	lines := strings.Split(shadow, "\n")
+	for i, line := range lines {
+		if parts := strings.SplitN(line, ":", 3); len(parts) == 3 && parts[0] == "root" {
+			lines[i] = "root:*:" + parts[2]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // createExt4Image creates an ext4 image file from a directory
-func createExt4Image(imagePath, sourceDir string, sizeMB int) error {
-	// Create a sparse file
-	if err := exec.Command("truncate", "-s", fmt.Sprintf("%dM", sizeMB), imagePath).Run(); err != nil {
-		return fmt.Errorf("failed to create image file: %w", err)
+func createExt4Image(imagePath, sourceDir string, sizeMB int) (err error) {
+	if output, err := exec.Command("truncate", "-s", fmt.Sprintf("%dM", sizeMB), imagePath).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to create image file: %w: %s", err, output)
+	}
+	if output, err := exec.Command("mkfs.ext4", "-F", "-L", "rootfs", imagePath).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to create ext4 filesystem: %w: %s", err, output)
 	}
 
-	// Create ext4 filesystem
-	mkfsCmd := exec.Command("mkfs.ext4", "-F", "-L", "rootfs", imagePath)
-	if output, err := mkfsCmd.CombinedOutput(); err != nil {
-		os.Remove(imagePath)
-		return fmt.Errorf("failed to create ext4 filesystem: %w: %s", err, string(output))
-	}
-
-	// Mount the image
 	mountPoint, err := os.MkdirTemp("", "vmm-mount-*")
 	if err != nil {
-		os.Remove(imagePath)
 		return fmt.Errorf("failed to create mount point: %w", err)
 	}
 	defer os.Remove(mountPoint) // not RemoveAll: if umount fails, the image is still mounted here
-
-	mountCmd := exec.Command("mount", "-o", "loop", imagePath, mountPoint)
-	if output, err := mountCmd.CombinedOutput(); err != nil {
-		os.Remove(imagePath)
-		return fmt.Errorf("failed to mount image: %w: %s", err, string(output))
+	if output, err := exec.Command("mount", "-o", "loop", imagePath, mountPoint).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to mount image: %w: %s", err, output)
 	}
-	defer exec.Command("umount", mountPoint).Run()
+	defer func() {
+		if output, uerr := exec.Command("umount", mountPoint).CombinedOutput(); uerr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to unmount image: %w: %s", uerr, output))
+		}
+	}()
 
-	// Copy files from source directory to mounted image
-	// Use tar to preserve permissions and special files
+	// tar preserves permissions and special files
 	tarCreate := exec.Command("tar", "-cf", "-", "-C", sourceDir, ".")
 	tarExtract := exec.Command("tar", "-xf", "-", "-C", mountPoint)
+	tarExtract.Stderr = os.Stderr // says when the image is too small
 	tarExtract.Stdin, _ = tarCreate.StdoutPipe()
-
 	if err := tarExtract.Start(); err != nil {
 		return fmt.Errorf("failed to start tar extract: %w", err)
 	}
@@ -415,7 +398,6 @@ func createExt4Image(imagePath, sourceDir string, sizeMB int) error {
 	if err := tarExtract.Wait(); err != nil {
 		return fmt.Errorf("failed to extract tar: %w", err)
 	}
-
 	return nil
 }
 
@@ -432,13 +414,10 @@ func containerEngine() (string, error) {
 
 // runCmdOutput runs a command and returns its output
 func runCmdOutput(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-	output, err := cmd.Output()
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("%s: %s", err, string(exitErr.Stderr))
-		}
-		return "", err
+	output, err := exec.Command(name, args...).Output()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return "", fmt.Errorf("%w: %s", err, exitErr.Stderr)
 	}
-	return string(output), nil
+	return string(output), err
 }
