@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
+	"syscall"
+
+	"github.com/raesene/baremetalvmm/scripts"
 )
 
 // ImportKernel imports a custom kernel binary
@@ -110,9 +112,13 @@ func (m *Manager) ImportDockerImage(dockerImage, imageName string, sizeMB int) e
 	if err != nil {
 		return fmt.Errorf("failed to create temp directory: %w", err)
 	}
-	// Not RemoveAll: the host's /dev is mounted in here for a while, and if
-	// that couldn't be unmounted its contents must survive this
-	defer exec.Command("rm", "-rf", "--one-file-system", tmpDir).Run()
+	// Not RemoveAll: nothing should be mounted in here, but if something is,
+	// its contents must survive this
+	defer func() {
+		if output, err := exec.Command("rm", "-rf", "--one-file-system", tmpDir).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to remove %s: %v: %s\n", tmpDir, err, output)
+		}
+	}()
 
 	exportDir := filepath.Join(tmpDir, "rootfs")
 	if err := os.MkdirAll(exportDir, 0755); err != nil {
@@ -160,6 +166,16 @@ func (m *Manager) ImportDockerImage(dockerImage, imageName string, sizeMB int) e
 		return fmt.Errorf("failed to configure rootfs: %w", err)
 	}
 
+	// A mount left in the rootfs would be missing from the image, or worse,
+	// be the host's
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return fmt.Errorf("failed to check for mounts: %w", err)
+	}
+	if err := checkNoMounts(string(mountinfo), exportDir); err != nil {
+		return fmt.Errorf("rootfs is not ready to copy: %w", err)
+	}
+
 	// Step 3: Create the ext4 image
 	fmt.Printf("  Creating %dMB ext4 image...\n", sizeMB)
 	unlock, err := m.lockImages("importing image '" + imageName + "'")
@@ -195,9 +211,35 @@ func configureRootfsForFirecracker(root *os.Root) error {
 	return configureGuest(root)
 }
 
+// rootfsCommand returns a command that runs in the root filesystem at dir, in
+// its own mount and PID namespaces (see scripts/rootfs-chroot.sh), so nothing
+// it does to mounts reaches the host. It is killed if vmm dies, or if the
+// calling thread ends: hold runtime.LockOSThread until it has finished.
+func rootfsCommand(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command("sh", append([]string{"-c", scripts.RootfsChroot, "rootfs-chroot.sh", dir}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	return cmd
+}
+
+// checkNoMounts returns an error if anything is mounted at or below dir,
+// according to mountinfo (the contents of /proc/self/mountinfo).
+func checkNoMounts(mountinfo, dir string) error {
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for line := range strings.Lines(mountinfo) {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		if target := unescape.Replace(fields[4]); target == dir || strings.HasPrefix(target, dir+"/") {
+			return fmt.Errorf("%s is still mounted", target)
+		}
+	}
+	return nil
+}
+
 // installGuestPackages installs what a VM needs and a container image lacks.
 func installGuestPackages(root *os.Root) error {
-	for _, dir := range []string{"dev", "dev/pts", "proc", "sys", "run", "tmp", "var/run", "var/log"} {
+	for _, dir := range []string{"dev", "proc", "sys", "run", "tmp", "var/run", "var/log"} {
 		// Often there, and var/run is usually a link to /run
 		if _, err := root.Lstat(dir); err == nil {
 			continue
@@ -205,32 +247,6 @@ func installGuestPackages(root *os.Root) error {
 		if err := root.MkdirAll(dir, 0755); err != nil {
 			return fmt.Errorf("failed to create %s: %w", dir, err)
 		}
-	}
-
-	var mounted []string
-	defer func() {
-		for _, target := range slices.Backward(mounted) {
-			exec.Command("umount", "-l", target).Run()
-		}
-	}()
-	for _, m := range []struct {
-		dir  string
-		args []string
-	}{
-		{"dev", []string{"--bind", "/dev"}},
-		{"dev/pts", []string{"--bind", "/dev/pts"}},
-		{"proc", []string{"-t", "proc", "proc"}},
-		{"sys", []string{"-t", "sysfs", "sysfs"}},
-	} {
-		// mount would follow a symlink onto the host's directory
-		if fi, err := root.Lstat(m.dir); err != nil || !fi.IsDir() {
-			return fmt.Errorf("/%s in the image is not a directory", m.dir)
-		}
-		target := filepath.Join(root.Name(), m.dir)
-		if output, err := exec.Command("mount", append(m.args, target)...).CombinedOutput(); err != nil {
-			return fmt.Errorf("failed to mount %s: %w: %s", target, err, output)
-		}
-		mounted = append(mounted, target)
 	}
 
 	// DNS for the package installation
@@ -245,7 +261,10 @@ func installGuestPackages(root *os.Root) error {
 
 	fmt.Println("  Installing systemd and openssh-server (this may take a while)...")
 	apt := func(args ...string) error {
-		cmd := exec.Command("chroot", append([]string{root.Name(), "apt-get"}, args...)...)
+		// The command is killed when the thread that started it ends
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		cmd := rootfsCommand(root.Name(), append([]string{"apt-get"}, args...)...)
 		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive", "PATH=/usr/sbin:/usr/bin:/sbin:/bin")
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -385,7 +404,7 @@ func createExt4Image(imagePath, sourceDir string, sizeMB int) (err error) {
 	}()
 
 	// tar preserves permissions and special files
-	tarCreate := exec.Command("tar", "-cf", "-", "-C", sourceDir, ".")
+	tarCreate := exec.Command("tar", "--one-file-system", "-cf", "-", "-C", sourceDir, ".")
 	tarExtract := exec.Command("tar", "-xf", "-", "-C", mountPoint)
 	tarExtract.Stderr = os.Stderr // says when the image is too small
 	tarExtract.Stdin, _ = tarCreate.StdoutPipe()

@@ -103,3 +103,15 @@ The new kernel is used from the VM's next start.
 ## VM Shows as Stopped When Running
 
 Check with `sudo vmm list`. Without sudo, vmm can't read its data directory (`/var/lib/vmm` is root-only) and fails with "permission denied". A VM's state comes from its hypervisor process, not its socket file, so a VM whose process is alive is reported as running even if the socket has gone missing.
+
+## SSH Logs In but Shows No Prompt After an Image Import
+
+Up to v0.19.4, two `vmm image import` runs that overlapped could unmount the host's `/dev/pts`. Interactive SSH then logs in but never shows a prompt, sshd logs `openpty: No such device`, and `findmnt /dev/pts` prints nothing. Commands without a terminal still work, so the host can be repaired without a reboot:
+
+```bash
+ssh <host> 'sudo -n mount -t devpts devpts /dev/pts -o rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000'
+```
+
+Drop the `-n` if you have a local console and sudo asks for a password. Then upgrade with `sudo vmm upgrade`: later versions never mount anything where the host can see it.
+
+An import that was killed in those versions leaves the host's `/dev` mounted in `/tmp/vmm-import-*/rootfs/dev`. Don't delete such a directory while `grep vmm-import /proc/self/mountinfo` prints anything, since that would delete the host's device nodes. Reboot first.

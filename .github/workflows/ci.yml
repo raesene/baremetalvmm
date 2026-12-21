@@ -44,6 +44,12 @@ jobs:
       - name: Run tests
         run: go test -v -race -shuffle=on -coverprofile=coverage.out ./...
 
+      # Skipped above, since it needs root. It works in its own mount namespace.
+      - name: Run rootfs mount tests as root
+        run: |
+          go test -c -o /tmp/image.test ./internal/image
+          sudo /tmp/image.test -test.v -test.run '^TestRootfsCommand'
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
