@@ -1,15 +1,10 @@
 package main
 
 import (
-	"context"
 	"fmt"
-	"os"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
-	"github.com/raesene/baremetalvmm/internal/image"
-	"github.com/raesene/baremetalvmm/internal/mount"
-	"github.com/raesene/baremetalvmm/internal/network"
-	"github.com/raesene/baremetalvmm/internal/snapshot"
+	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
 	"github.com/spf13/cobra"
@@ -39,69 +34,11 @@ func deleteCmd() *cobra.Command {
 			// Update state based on actual running status
 			hypervisor.UpdateVMState(existingVM)
 
-			// Check if running
-			if existingVM.State == vm.StateRunning {
-				if !force {
-					return fmt.Errorf("VM '%s' is running. Use --force to delete anyway", name)
-				}
-				// Stop VM if force. Never delete the VM's state while its
-				// Firecracker process survives, or the process is orphaned
-				// with no record of how to reach it.
-				fmt.Printf("Stopping VM '%s'...\n", name)
-				ctx := context.Background()
-				if err := hypervisor.Terminate(ctx, existingVM); err != nil {
-					existingVM.State = vm.StateError
-					if saveErr := existingVM.Save(paths.VMs); saveErr != nil {
-						fmt.Printf("Warning: failed to save VM state: %v\n", saveErr)
-					}
-					return fmt.Errorf("refusing to delete VM '%s': %w", name, err)
-				}
+			if existingVM.State == vm.StateRunning && !force {
+				return fmt.Errorf("VM '%s' is running. Use --force to delete anyway", name)
 			}
-
-			// Cleanup network resources
-			netMgr := network.NewManager(cfg.BridgeName, cfg.Subnet, cfg.Gateway, cfg.HostInterface)
-			if existingVM.TapDevice != "" && netMgr.TapExists(existingVM.TapDevice) {
-				if err := netMgr.DeleteTap(existingVM.TapDevice); err != nil {
-					fmt.Printf("Warning: failed to delete TAP device: %v\n", err)
-				}
-			}
-
-			clearPortForwards(netMgr, existingVM)
-			if existingVM.RestrictLocalNetworks && existingVM.IPAddress != "" {
-				if err := netMgr.SetLocalNetworkRestriction(false, existingVM.TapDevice, existingVM.MacAddress, existingVM.IPAddress); err != nil {
-					fmt.Printf("Warning: failed to remove local network restriction: %v\n", err)
-				}
-			}
-
-			// Delete VM rootfs
-			imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
-			if err := imgMgr.DeleteVMRootfs(name, paths.VMs); err != nil {
-				fmt.Printf("Warning: failed to delete VM rootfs: %v\n", err)
-			}
-
-			// Delete mount images
-			if len(existingVM.Mounts) > 0 {
-				mountMgr := mount.NewManager(paths.Mounts)
-				if err := mountMgr.DeleteAllMountImages(name, existingVM.Mounts); err != nil {
-					fmt.Printf("Warning: failed to delete mount images: %v\n", err)
-				}
-			}
-
-			// Delete any snapshots belonging to this VM
-			snapMgr := snapshot.NewManager(paths.Snapshots)
-			if snaps, _ := snapMgr.List(name); len(snaps) > 0 {
-				fmt.Printf("Deleting %d snapshot(s) for VM '%s'...\n", len(snaps), name)
-			}
-			if err := snapMgr.DeleteAllForVM(name); err != nil {
-				fmt.Printf("Warning: failed to delete snapshots: %v\n", err)
-			}
-
-			// Delete socket file
-			os.Remove(existingVM.SocketPath)
-
-			// Delete VM config
-			if err := vm.Delete(paths.VMs, name); err != nil {
-				return fmt.Errorf("failed to delete VM: %w", err)
+			if err := lifecycle.Delete(cfg, existingVM, cliOptions("")); err != nil {
+				return err
 			}
 
 			fmt.Printf("Deleted VM '%s'\n", name)

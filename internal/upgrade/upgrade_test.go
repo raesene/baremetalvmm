@@ -87,13 +87,22 @@ type fakeGitHub struct {
 	*httptest.Server
 	files    map[string][]byte // path -> body
 	releases []map[string]any
+	latest   string // tag marked as latest, "" for none
+
+	noListing bool
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	f := &fakeGitHub{files: map[string][]byte{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/repos/o/r/releases":
+		case r.URL.Path == "/repos/o/r/releases/latest" && f.latest != "":
+			for _, rel := range f.releases {
+				if rel["tag_name"] == f.latest {
+					json.NewEncoder(w).Encode(rel)
+				}
+			}
+		case r.URL.Path == "/repos/o/r/releases" && !f.noListing:
 			json.NewEncoder(w).Encode(f.releases)
 		case strings.HasPrefix(r.URL.Path, "/repos/o/r/releases/tags/"):
 			tag := strings.TrimPrefix(r.URL.Path, "/repos/o/r/releases/tags/")
@@ -168,6 +177,22 @@ func TestLatestReleaseSkipsNonBinaryAndPrereleases(t *testing.T) {
 	}
 	if rel.Version != "0.13.1" {
 		t.Fatalf("latest = %s, want 0.13.1", rel.Version)
+	}
+}
+
+// The release marked latest is used without looking at the listing, which it
+// may be too old for, unless the one marked isn't vmm's.
+func TestLatestReleaseUsesTheOneMarkedLatest(t *testing.T) {
+	for _, marked := range []string{"v0.13.1", "dev-rootfs-latest"} {
+		f := newFakeGitHub(t)
+		f.addRelease("v0.13.1", false, nil)
+		f.addRelease("dev-rootfs-latest", false, nil)
+		f.latest = marked
+		f.noListing = marked == "v0.13.1"
+		rel, err := f.client().LatestRelease(context.Background())
+		if err != nil || rel.Version != "0.13.1" {
+			t.Errorf("latest marked %s: got %+v, %v", marked, rel, err)
+		}
 	}
 }
 

@@ -140,8 +140,13 @@ if [ "$BUILD_FROM_SOURCE" = 1 ]; then
 else
     if [ -z "$VERSION" ]; then
         say "Finding the latest release..."
-        VERSION=$(fetch_stdout "https://api.github.com/repos/$GITHUB_REPO/releases?per_page=100" \
-            | grep -o '"tag_name": *"v[0-9][0-9.]*"' | head -1 | sed -E 's/.*"v([^"]+)"/\1/') || true
+        # Kernel and rootfs releases crowd vmm's out of the release list, so ask
+        # for the one marked latest, and search the list only if that isn't vmm's.
+        for query in releases/latest "releases?per_page=100"; do
+            VERSION=$(fetch_stdout "https://api.github.com/repos/$GITHUB_REPO/$query" \
+                | grep -o '"tag_name": *"v[0-9][0-9.]*"' | head -1 | sed -E 's/.*"v([^"]+)"/\1/') || true
+            [ -z "$VERSION" ] || break
+        done
         [ -n "$VERSION" ] || die "could not determine the latest release (GitHub API unreachable or rate limited?); pass --version"
     fi
     TARBALL="vmm_${VERSION}_linux_${ARCH}.tar.gz"

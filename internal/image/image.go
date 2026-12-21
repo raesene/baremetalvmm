@@ -426,73 +426,30 @@ type ghAsset struct {
 	UpdatedAt          time.Time `json:"updated_at"`
 }
 
-// findLatestKernelURL queries GitHub releases for the latest kernel-* release
-// and returns the download URL for the vmlinux.bin asset.
-// Returns empty string if no kernel release is found.
-func findLatestKernelURL() string {
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(GitHubAPI)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-
-	var releases []ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return ""
-	}
-
-	// Find the first (most recent) release with a kernel-* tag
-	for _, rel := range releases {
-		if !strings.HasPrefix(rel.TagName, "kernel-") {
-			continue
+// latestAssetURL returns the download URL of an asset in the newest release
+// whose tag starts with prefix, or "" if there is none or GitHub can't be
+// reached. The repository publishes several kinds of release, so the newest of
+// one kind can be a long way down the list.
+func latestAssetURL(prefix, assetName string) string {
+	for page := 1; page <= maxReleasePages; page++ {
+		releases, more, err := fetchReleasePage(page)
+		if err != nil {
+			return ""
 		}
-		for _, asset := range rel.Assets {
-			if asset.Name == DefaultKernelName {
-				return asset.BrowserDownloadURL
+		for _, rel := range releases {
+			if !strings.HasPrefix(rel.TagName, prefix) {
+				continue
+			}
+			for _, asset := range rel.Assets {
+				if asset.Name == assetName {
+					return asset.BrowserDownloadURL
+				}
 			}
 		}
-	}
-
-	return ""
-}
-
-// findLatestRootfsURL queries GitHub releases for the latest rootfs-* release
-// and returns the download URL for the rootfs.ext4.gz asset.
-// Returns empty string if no rootfs release is found.
-func findLatestRootfsURL() string {
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(GitHubAPI)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-
-	var releases []ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return ""
-	}
-
-	// Find the first (most recent) release with a rootfs-* tag
-	for _, rel := range releases {
-		if !strings.HasPrefix(rel.TagName, "rootfs-") {
-			continue
-		}
-		for _, asset := range rel.Assets {
-			if asset.Name == "rootfs.ext4.gz" {
-				return asset.BrowserDownloadURL
-			}
+		if !more {
+			break
 		}
 	}
-
 	return ""
 }
 
@@ -625,7 +582,7 @@ func (m *Manager) EnsureDefaultImages() error {
 		fmt.Println("Downloading default kernel...")
 
 		// Try GitHub releases first, fall back to static URL
-		kernelURL := findLatestKernelURL()
+		kernelURL := latestAssetURL("kernel-", DefaultKernelName)
 		if kernelURL != "" {
 			fmt.Println("  Found kernel in GitHub releases")
 		} else {
@@ -658,7 +615,7 @@ func (m *Manager) EnsureDefaultImages() error {
 		fmt.Println("Downloading default rootfs (this may take a while)...")
 
 		// Try GitHub releases first (gzipped), fall back to S3 URL
-		rootfsURL := findLatestRootfsURL()
+		rootfsURL := latestAssetURL("rootfs-", "rootfs.ext4.gz")
 		if rootfsURL != "" {
 			fmt.Println("  Found rootfs in GitHub releases")
 
@@ -1080,36 +1037,46 @@ type AvailableRelease struct {
 	Outdated bool
 }
 
+// maxReleasePages bounds how far back the release listing is read.
+const maxReleasePages = 5
+
+// releasesURL is replaced in tests.
+var releasesURL = GitHubAPI
+
 // fetchReleases returns the project's GitHub releases, newest first.
 func fetchReleases() ([]ghRelease, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
-
 	var releases []ghRelease
-	for page := 1; page <= 5; page++ {
-		url := fmt.Sprintf("%s?per_page=100&page=%d", GitHubAPI, page)
-		resp, err := client.Get(url)
+	for page := 1; page <= maxReleasePages; page++ {
+		pageReleases, more, err := fetchReleasePage(page)
 		if err != nil {
-			return nil, fmt.Errorf("failed to query GitHub: %w", err)
+			return nil, err
 		}
-
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return nil, fmt.Errorf("GitHub API returned %s", resp.Status)
-		}
-
-		var pageReleases []ghRelease
-		if err := json.NewDecoder(resp.Body).Decode(&pageReleases); err != nil {
-			resp.Body.Close()
-			return nil, fmt.Errorf("failed to parse GitHub response: %w", err)
-		}
-		resp.Body.Close()
-
 		releases = append(releases, pageReleases...)
-		if len(pageReleases) < 100 {
+		if !more {
 			break
 		}
 	}
 	return releases, nil
+}
+
+// fetchReleasePage returns one page of the project's GitHub releases, newest
+// first, and whether there may be more after it.
+func fetchReleasePage(page int) ([]ghRelease, bool, error) {
+	const perPage = 100
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("%s?per_page=%d&page=%d", releasesURL, perPage, page))
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to query GitHub: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("GitHub API returned %s", resp.Status)
+	}
+	var releases []ghRelease
+	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
+		return nil, false, fmt.Errorf("failed to parse GitHub response: %w", err)
+	}
+	return releases, len(releases) == perPage, nil
 }
 
 // ListAvailableReleases queries GitHub for all downloadable kernel and rootfs releases

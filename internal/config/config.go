@@ -311,6 +311,19 @@ func MigrateSystemConfig() (string, error) {
 	return src, nil
 }
 
+// ExpandHome replaces a leading ~ with the home directory, which under sudo is
+// that of the user who ran it.
+func ExpandHome(path string) string {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path
+	}
+	home, _ := os.UserHomeDir()
+	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
+		home = filepath.Join(homeRoot, sudoUser)
+	}
+	return home + path[1:]
+}
+
 // legacyConfigPath finds the per-user config MigrateSystemConfig copies.
 func legacyConfigPath() (string, error) {
 	candidates := []string{userConfigPath()}

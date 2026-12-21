@@ -2,15 +2,14 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
-	"github.com/raesene/baremetalvmm/internal/network"
-	"github.com/raesene/baremetalvmm/internal/portforward"
+	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/snapshot"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -85,64 +84,23 @@ func (s *Server) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snapMgr := snapshot.NewManager(paths.Snapshots)
-	meta, err := snapMgr.Get(name, snapName)
-	if err != nil {
-		httpError(w, r, err.Error(), http.StatusNotFound)
-		return
-	}
-
-	hv, err := hypervisor.SnapshotterFor(v)
-	if err == nil {
-		err = meta.Compatible(hv)
-	}
-	if err != nil {
-		httpError(w, r, err.Error(), http.StatusConflict)
-		return
-	}
-
 	source := requestSource(r)
 	release := s.sseBroker.Hold(kindVM, name)
 	defer release()
 
-	hv.UpdateVMState(v)
-	ctx := context.Background()
-	netMgr := network.NewManager(s.cfg.BridgeName, s.cfg.Subnet, s.cfg.Gateway, s.cfg.HostInterface)
-
-	// The VM must be stopped before its disks are overwritten.
-	if v.State == vm.StateRunning {
-		v.State = vm.StateStopping
-		saveVMLog(v, paths.VMs)
-		if err := hypervisor.Terminate(ctx, v); err != nil {
-			v.State = vm.StateError
-			saveVMLog(v, paths.VMs)
-			s.sseBroker.Record(kindVM, name, string(vm.StateError), source, "restore: "+err.Error())
-			httpError(w, r, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if v.TapDevice != "" && netMgr.TapExists(v.TapDevice) {
-			if err := netMgr.DeleteTap(v.TapDevice); err != nil {
-				log.Printf("restore %s: failed to delete TAP device %s: %v", name, v.TapDevice, err)
-			}
-		}
-		if err := portforward.Clear(netMgr, v); err != nil {
-			log.Printf("restore %s: failed to remove port forwards: %v", name, err)
-		}
-		v.State = vm.StateStopped
-		saveVMLog(v, paths.VMs)
-	}
-
-	logPath := fmt.Sprintf("%s/%s.log", paths.Logs, name)
-	if _, err := snapMgr.Restore(ctx, hv, netMgr, v, snapName, logPath, true); err != nil {
-		v.State = vm.StateError
-		saveVMLog(v, paths.VMs)
-		s.sseBroker.Record(kindVM, name, string(vm.StateError), source, "restore "+snapName+": "+err.Error())
+	err = lifecycle.RestoreSnapshot(s.cfg, v, snapName, true, logOptions("vm "+name))
+	switch {
+	case errors.Is(err, lifecycle.ErrNotFound):
+		httpError(w, r, err.Error(), http.StatusNotFound)
+		return
+	case errors.Is(err, lifecycle.ErrInvalid):
+		// The VM's backend can't restore this snapshot
+		httpError(w, r, err.Error(), http.StatusConflict)
+		return
+	case err != nil:
+		s.sseBroker.Record(kindVM, name, string(v.State), source, "restore "+snapName+": "+err.Error())
 		httpError(w, r, err.Error(), http.StatusInternalServerError)
 		return
-	}
-	saveVMLog(v, paths.VMs)
-	if err := portforward.Apply(netMgr, v); err != nil {
-		log.Printf("restore %s: failed to apply port forwards: %v", name, err)
 	}
 	s.sseBroker.Note(kindVM, name, "restored", source, "from "+snapName)
 	s.sseBroker.Record(kindVM, name, string(v.State), source, "")
@@ -219,12 +177,4 @@ func (s *Server) handleAPISnapshotDelete(w http.ResponseWriter, r *http.Request)
 	}
 	s.sseBroker.Note(kindVM, name, "snapshot", sourceAPI, "deleted "+snapName)
 	jsonResponse(w, map[string]string{"status": "deleted"})
-}
-
-// saveVMLog saves VM state from a web handler, logging rather than failing
-// the request: by this point the VM operation itself has already happened.
-func saveVMLog(v *vm.VM, dir string) {
-	if err := v.Save(dir); err != nil {
-		log.Printf("vm %s: failed to save state: %v", v.Name, err)
-	}
 }

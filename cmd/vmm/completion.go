@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-
 	"github.com/raesene/baremetalvmm/internal/cluster"
 	"github.com/raesene/baremetalvmm/internal/image"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -72,15 +70,4 @@ func completeImageNames(cmd *cobra.Command, args []string, toComplete string) ([
 		names = append(names, r)
 	}
 	return names, cobra.ShellCompDirectiveNoFileComp
-}
-
-func expandHomePath(path string) string {
-	if len(path) > 0 && path[0] == '~' {
-		home, _ := os.UserHomeDir()
-		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
-			home = "/home/" + sudoUser
-		}
-		return home + path[1:]
-	}
-	return path
 }

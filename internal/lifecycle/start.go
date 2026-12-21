@@ -1,6 +1,7 @@
-// Package lifecycle starts VMs. The CLI, autostart, cluster provisioning and
-// the web UI all go through Start, so a VM boots the same way whichever entry
-// point asked for it.
+// Package lifecycle creates, starts, stops, resizes, restores and deletes VMs
+// and clusters. The CLI, autostart and the web UI all go through it, so an
+// operation does the same thing whichever entry point asked for it. They parse
+// requests and report results; what happens to the host belongs here.
 package lifecycle
 
 import (
@@ -12,13 +13,13 @@ import (
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/image"
 	"github.com/raesene/baremetalvmm/internal/mount"
-	"github.com/raesene/baremetalvmm/internal/network"
 	"github.com/raesene/baremetalvmm/internal/portforward"
 	"github.com/raesene/baremetalvmm/internal/sshkey"
 	"github.com/raesene/baremetalvmm/internal/vm"
 )
 
-// Options control how Start reports progress and how strict it is.
+// Options control how an operation reports progress and, for Start, how strict
+// it is.
 type Options struct {
 	// BestEffort carries on when a guest customisation step fails (SSH keys,
 	// DNS, a mount image) or the bridge can't be set up, reporting it through
@@ -133,7 +134,7 @@ func Start(cfg *config.Config, v *vm.VM, opts Options) error {
 		}
 	}
 
-	netMgr := network.NewManager(cfg.BridgeName, cfg.Subnet, cfg.Gateway, cfg.HostInterface)
+	netMgr := newNetManager(cfg)
 	if err := netMgr.EnsureBridge(); err != nil {
 		if err := opts.soft(fmt.Errorf("failed to setup bridge: %w", err)); err != nil {
 			return err

@@ -7,7 +7,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
-	"github.com/raesene/baremetalvmm/internal/network"
+	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/snapshot"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -79,24 +79,8 @@ func snapshotCreateCmd() *cobra.Command {
 
 			if stop {
 				// The VM was left paused by Create; fully stop it now.
-				fmt.Printf("Stopping VM '%s'...\n", vmName)
-				v.State = vm.StateStopping
-				saveVMWarn(v, paths.VMs)
-				if err := hypervisor.Terminate(ctx, v); err != nil {
-					v.State = vm.StateError
-					saveVMWarn(v, paths.VMs)
-					return fmt.Errorf("snapshot created, but failed to stop VM '%s': %w", vmName, err)
-				}
-				netMgr := network.NewManager(cfg.BridgeName, cfg.Subnet, cfg.Gateway, cfg.HostInterface)
-				if v.TapDevice != "" && netMgr.TapExists(v.TapDevice) {
-					if err := netMgr.DeleteTap(v.TapDevice); err != nil {
-						fmt.Printf("Warning: failed to delete TAP device: %v\n", err)
-					}
-				}
-				clearPortForwards(netMgr, v)
-				v.State = vm.StateStopped
-				if err := v.Save(paths.VMs); err != nil {
-					return fmt.Errorf("snapshot created and VM stopped, but failed to save VM state: %w", err)
+				if err := lifecycle.Stop(cfg, v, cliOptions("")); err != nil {
+					return fmt.Errorf("snapshot created, but %w", err)
 				}
 			}
 
@@ -175,75 +159,23 @@ func snapshotRestoreCmd() *cobra.Command {
 				return fmt.Errorf("VM '%s' not found", vmName)
 			}
 
-			snapMgr := snapshot.NewManager(paths.Snapshots)
-			meta, err := snapMgr.Get(vmName, snapName)
-			if err != nil {
+			hypervisor.UpdateVMState(v)
+			if v.State == vm.StateRunning && !force {
+				return fmt.Errorf("VM '%s' is running; stop it first or use --force to stop and restore", vmName)
+			}
+			if err := lifecycle.RestoreSnapshot(cfg, v, snapName, !noStart, cliOptions("")); err != nil {
 				return err
-			}
-
-			hv, err := hypervisor.SnapshotterFor(v)
-			if err != nil {
-				return err
-			}
-			if err := meta.Compatible(hv); err != nil {
-				return err
-			}
-			hv.UpdateVMState(v)
-
-			ctx := context.Background()
-			netMgr := network.NewManager(cfg.BridgeName, cfg.Subnet, cfg.Gateway, cfg.HostInterface)
-
-			// The VM must be stopped before its disks are overwritten.
-			if v.State == vm.StateRunning {
-				if !force {
-					return fmt.Errorf("VM '%s' is running; stop it first or use --force to stop and restore", vmName)
-				}
-				fmt.Printf("Stopping VM '%s'...\n", vmName)
-				v.State = vm.StateStopping
-				saveVMWarn(v, paths.VMs)
-				if err := hypervisor.Terminate(ctx, v); err != nil {
-					v.State = vm.StateError
-					saveVMWarn(v, paths.VMs)
-					return fmt.Errorf("failed to stop VM '%s' before restore: %w", vmName, err)
-				}
-				if v.TapDevice != "" && netMgr.TapExists(v.TapDevice) {
-					if err := netMgr.DeleteTap(v.TapDevice); err != nil {
-						fmt.Printf("Warning: failed to delete TAP device: %v\n", err)
-					}
-				}
-				clearPortForwards(netMgr, v)
-				v.State = vm.StateStopped
-				saveVMWarn(v, paths.VMs)
-			}
-
-			if ver := hv.Version(); ver != "" && meta.BackendVersion != "" && ver != meta.BackendVersion {
-				fmt.Printf("Warning: snapshot was taken with %s %s but %s is installed; restore may fail.\n", meta.BackendName(), meta.BackendVersion, ver)
-			}
-
-			fmt.Printf("Restoring VM '%s' from snapshot '%s'...\n", vmName, snapName)
-			logPath := fmt.Sprintf("%s/%s.log", paths.Logs, vmName)
-			if _, err := snapMgr.Restore(ctx, hv, netMgr, v, snapName, logPath, !noStart); err != nil {
-				v.State = vm.StateError
-				saveVMWarn(v, paths.VMs)
-				return fmt.Errorf("failed to restore snapshot: %w", err)
 			}
 
 			if noStart {
-				v.State = vm.StateStopped
-				if err := v.Save(paths.VMs); err != nil {
-					return fmt.Errorf("disks restored, but failed to save VM state: %w", err)
-				}
 				fmt.Printf("VM '%s' disks restored from snapshot '%s' (VM left stopped)\n", vmName, snapName)
 				return nil
 			}
 
-			if err := v.Save(paths.VMs); err != nil {
-				return fmt.Errorf("VM '%s' restored and running (PID %d), but failed to save its state; 'vmm list' may not show it correctly: %w", vmName, v.PID, err)
-			}
 			fmt.Printf("VM '%s' restored from snapshot '%s' and resumed\n", vmName, snapName)
 			fmt.Printf("  IP Address: %s\n", v.IPAddress)
 			fmt.Printf("  PID: %d\n", v.PID)
-			applyPortForwards(netMgr, v)
+			printPortForwards(v)
 			return nil
 		},
 	}
@@ -321,12 +253,4 @@ func snapshotDeleteCmd() *cobra.Command {
 		},
 	}
 	return cmd
-}
-
-// saveVMWarn saves VM state partway through an operation. A failure there
-// shouldn't abort the operation, so it is reported as a warning.
-func saveVMWarn(v *vm.VM, dir string) {
-	if err := v.Save(dir); err != nil {
-		fmt.Printf("Warning: failed to save VM state: %v\n", err)
-	}
 }

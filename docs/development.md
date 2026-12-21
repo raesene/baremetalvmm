@@ -59,7 +59,7 @@ go test ./...
 │   ├── firecracker/          # Firecracker backend (default)
 │   ├── cloudhypervisor/      # Cloud Hypervisor backend (nested VMs)
 │   ├── vmproc/               # Hypervisor process matching and stop logic
-│   ├── lifecycle/            # VM start, shared by CLI, autostart, clusters and web
+│   ├── lifecycle/            # Create/start/stop/delete of VMs and clusters, shared by CLI and web
 │   ├── network/              # TAP/bridge networking
 │   ├── image/                # Kernel/rootfs management
 │   ├── mount/                # Host directory mount management

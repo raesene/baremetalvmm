@@ -122,8 +122,26 @@ func (c *Client) getJSON(ctx context.Context, url string, v any) error {
 var errNotFound = errors.New("not found")
 
 // LatestRelease returns the newest published, non-prerelease v* release. The
-// repository also publishes kernel-* and rootfs-* releases, which are skipped.
+// repository also publishes many kernel-* and rootfs-* releases, which push it
+// down the release list, so it asks for the one GitHub marks as latest. The
+// workflows publish the others with --latest=false; if one is marked anyway,
+// the list is searched instead.
 func (c *Client) LatestRelease(ctx context.Context) (*Release, error) {
+	var latest ghRelease
+	url := fmt.Sprintf("%s/repos/%s/releases/latest", c.APIBase, c.Repo)
+	if err := c.getJSON(ctx, url, &latest); err != nil && !errors.Is(err, errNotFound) {
+		return nil, fmt.Errorf("fetching the latest release: %w", err)
+	}
+	if strings.HasPrefix(latest.TagName, "v") {
+		if _, ok := ParseVersion(latest.TagName); ok {
+			return latest.toRelease(), nil
+		}
+	}
+	return c.latestListed(ctx)
+}
+
+// latestListed returns the highest v* release among the newest 100 releases.
+func (c *Client) latestListed(ctx context.Context) (*Release, error) {
 	var releases []ghRelease
 	url := fmt.Sprintf("%s/repos/%s/releases?per_page=100", c.APIBase, c.Repo)
 	if err := c.getJSON(ctx, url, &releases); err != nil {

@@ -13,7 +13,7 @@ import (
 	"github.com/raesene/baremetalvmm/internal/vm"
 )
 
-// Resources are the sizes Resize can change. Zero leaves a value as it is.
+// Resources are a VM's sizes. For Resize, zero leaves a value as it is.
 type Resources struct {
 	CPUs       int
 	MemoryMB   int
@@ -30,11 +30,6 @@ var ErrDiskShrink = errors.New("disks can only grow")
 // size outside the limits. The error's message is the validation message.
 var ErrInvalidResources = errors.New("invalid resources")
 
-type invalidError struct{ error }
-
-func (e invalidError) Unwrap() error      { return e.error }
-func (invalidError) Is(target error) bool { return target == ErrInvalidResources }
-
 // Resize changes a stopped VM's vCPUs, memory and disk size and saves it.
 // Neither backend can resize a running guest, so a running VM is refused;
 // the new CPU and memory sizes apply from its next start. A disk that
@@ -45,21 +40,21 @@ func (invalidError) Is(target error) bool { return target == ErrInvalidResources
 // already had the sizes asked for.
 func Resize(cfg *config.Config, v *vm.VM, want Resources) ([]string, error) {
 	if want == (Resources{}) {
-		return nil, invalidError{errors.New("nothing to change: give a CPU count, memory or disk size")}
+		return nil, kindError{errors.New("nothing to change: give a CPU count, memory or disk size"), ErrInvalidResources}
 	}
 	if want.CPUs != 0 {
 		if err := validate.CPUs(want.CPUs); err != nil {
-			return nil, invalidError{err}
+			return nil, kindError{err, ErrInvalidResources}
 		}
 	}
 	if want.MemoryMB != 0 {
 		if err := validate.MemoryMB(want.MemoryMB); err != nil {
-			return nil, invalidError{err}
+			return nil, kindError{err, ErrInvalidResources}
 		}
 	}
 	if want.DiskSizeMB != 0 {
 		if err := validate.DiskSizeMB(want.DiskSizeMB); err != nil {
-			return nil, invalidError{err}
+			return nil, kindError{err, ErrInvalidResources}
 		}
 	}
 

@@ -1,20 +1,14 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/raesene/baremetalvmm/internal/cluster"
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
-	"github.com/raesene/baremetalvmm/internal/image"
+	"github.com/raesene/baremetalvmm/internal/config"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
-	"github.com/raesene/baremetalvmm/internal/mount"
-	"github.com/raesene/baremetalvmm/internal/network"
-	"github.com/raesene/baremetalvmm/internal/sshkey"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
 	"github.com/spf13/cobra"
@@ -83,20 +77,7 @@ func clusterCreateCmd() *cobra.Command {
 			}
 			isOpenShift := distro == cluster.DistroOpenShift
 
-			cni = cluster.NormalizeCNI(cni)
-			if err := validate.CNI(cni); err != nil {
-				return err
-			}
-
-			if err := cfg.EnsureDirectories(); err != nil {
-				return fmt.Errorf("failed to create directories: %w", err)
-			}
-
 			paths := cfg.GetPaths()
-
-			if cluster.Exists(paths.Clusters, name) {
-				return fmt.Errorf("cluster '%s' already exists", name)
-			}
 
 			// Resolve SSH key path
 			defaults := cfg.GetVMDefaults()
@@ -109,7 +90,7 @@ func clusterCreateCmd() *cobra.Command {
 			// to it, provisions the cluster; otherwise the managed key does.
 			var sshPrivateKeyPath, sshPubKeyPath string
 			if sshKeyPath != "" {
-				sshKeyPath = expandHomePath(sshKeyPath)
+				sshKeyPath = config.ExpandHome(sshKeyPath)
 				if strings.HasSuffix(sshKeyPath, ".pub") {
 					sshPubKeyPath = sshKeyPath
 					sshPrivateKeyPath = strings.TrimSuffix(sshKeyPath, ".pub")
@@ -124,82 +105,6 @@ func clusterCreateCmd() *cobra.Command {
 					sshPrivateKeyPath = ""
 				}
 			}
-			if sshPrivateKeyPath == "" {
-				if err := sshkey.EnsureKeyPair(paths.SSH); err != nil {
-					return fmt.Errorf("failed to ensure vmm SSH key: %w", err)
-				}
-				sshPrivateKeyPath = sshkey.PrivateKeyPath(paths.SSH)
-				fmt.Println("Using vmm-managed SSH key for cluster provisioning")
-			}
-
-			// OpenShift (MicroShift) is single-node and needs a heavier control plane.
-			if isOpenShift {
-				if workers > 0 {
-					fmt.Println("Note: OpenShift (MicroShift) is single-node; ignoring --workers")
-					workers = 0
-				}
-				if !cmd.Flags().Changed("cpus") && cpus < 4 {
-					cpus = 4
-				}
-				if !cmd.Flags().Changed("memory") && memory < 8192 {
-					memory = 8192
-				}
-				if !cmd.Flags().Changed("disk") && disk < 20480 {
-					disk = 20480
-				}
-			}
-
-			// Validate resource bounds
-			if err := validate.CPUs(cpus); err != nil {
-				return err
-			}
-			if err := validate.MemoryMB(memory); err != nil {
-				return err
-			}
-			if err := validate.DiskSizeMB(disk); err != nil {
-				return err
-			}
-			if isOpenShift {
-				if err := validate.OpenShiftVersion(openshiftVersion); err != nil {
-					return err
-				}
-				if cpus < 2 {
-					return fmt.Errorf("OpenShift requires at least 2 CPUs (got %d)", cpus)
-				}
-				if memory < 4096 {
-					return fmt.Errorf("OpenShift requires at least 4096 MB memory (got %d)", memory)
-				}
-				if disk < 10240 {
-					return fmt.Errorf("OpenShift requires at least 10240 MB disk (got %d)", disk)
-				}
-			} else {
-				if k8sVersion != "" {
-					if err := validate.K8sVersionOrMinor(k8sVersion); err != nil {
-						return err
-					}
-				}
-				if cpus < 2 {
-					return fmt.Errorf("Kubernetes requires at least 2 CPUs (got %d)", cpus)
-				}
-				if memory < 2048 {
-					return fmt.Errorf("Kubernetes requires at least 2048 MB memory (got %d)", memory)
-				}
-			}
-
-			// Create cluster config
-			cl := cluster.NewCluster(name, workers, k8sVersion, distro, cni)
-			cl.CPUs = cpus
-			cl.MemoryMB = memory
-			cl.DiskSizeMB = disk
-			cl.SSHKeyPath = sshPrivateKeyPath
-			cl.Image = imageName
-			cl.Kernel = kernelName
-			if isOpenShift {
-				cl.OpenShiftVer = openshiftVersion
-				cl.K8sVersion = ""
-			}
-
-			// Read SSH public key (if user provided one)
 			var sshPubKey string
 			if sshPubKeyPath != "" {
 				keyData, err := os.ReadFile(sshPubKeyPath)
@@ -209,210 +114,54 @@ func clusterCreateCmd() *cobra.Command {
 				sshPubKey = string(keyData)
 			}
 
-			// Validate image/kernel exist if specified
-			imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
-			if imageName != "" && !imgMgr.ImageExists(imageName) {
-				return fmt.Errorf("image '%s' not found", imageName)
+			// The flags show the kubeadm sizes as their defaults
+			size := lifecycle.ClusterDefaults(distro)
+			if cmd.Flags().Changed("cpus") {
+				size.CPUs = cpus
 			}
-			if kernelName != "" && !imgMgr.KernelExists(kernelName) {
-				return fmt.Errorf("kernel '%s' not found", kernelName)
+			if cmd.Flags().Changed("memory") {
+				size.MemoryMB = memory
 			}
-
-			if isOpenShift {
-				// MicroShift needs broad kernel module coverage for CRI-O + kindnet;
-				// prefer security-kernel (6.12 LTS), falling back to k8s-kernel.
-				if !cmd.Flags().Changed("kernel") {
-					if imgMgr.KernelExists("security-kernel") {
-						kernelName = "security-kernel"
-						cl.Kernel = kernelName
-						fmt.Println("Using security-kernel (default for OpenShift clusters)")
-					} else if imgMgr.KernelExists("k8s-kernel") {
-						kernelName = "k8s-kernel"
-						cl.Kernel = kernelName
-						fmt.Println("Using k8s-kernel (default for OpenShift clusters)")
-					}
-				}
-				// MicroShift is installed on provision onto the base Ubuntu rootfs;
-				// leaving the image empty uses the default rootfs.
-			} else {
-				if !cmd.Flags().Changed("kernel") {
-					if imgMgr.KernelExists("k8s-kernel") {
-						kernelName = "k8s-kernel"
-						cl.Kernel = kernelName
-						fmt.Println("Using k8s-kernel (default for clusters)")
-					}
-				}
-
-				// The image and Kubernetes version must agree: pick one from the other.
-				chosen, version, err := cluster.ChooseK8sImage(imgMgr, imageName, k8sVersion)
-				if err != nil {
-					return err
-				}
-				if imageName == "" && chosen != "" {
-					fmt.Printf("Using pre-built Kubernetes rootfs: %s\n", chosen)
-				}
-				imageName = chosen
-				cl.Image = chosen
-				cl.K8sVersion = version
+			if cmd.Flags().Changed("disk") {
+				size.DiskSizeMB = disk
 			}
 
-			if nested {
-				if err := lifecycle.CheckNestedCluster(imgMgr, isOpenShift, kernelName); err != nil {
-					return err
-				}
-				cl.Nested = true
-				fmt.Println("Nodes will run nested under cloud-hypervisor")
-			}
-
-			if adminWorkstation {
-				cl.AdminVM = name + "-admin"
-			}
-			if err := cl.CheckVMNames(paths.VMs); err != nil {
+			cl, vms, err := lifecycle.CreateCluster(cfg, lifecycle.ClusterSpec{
+				Name:             name,
+				Distro:           distro,
+				CNI:              cni,
+				Workers:          workers,
+				Resources:        size,
+				K8sVersion:       k8sVersion,
+				OpenShiftVersion: openshiftVersion,
+				Image:            imageName,
+				Kernel:           kernelName,
+				SSHPublicKey:     sshPubKey,
+				SSHKeyPath:       sshPrivateKeyPath,
+				Nested:           nested,
+				AdminWorkstation: adminWorkstation,
+			}, cliOptions(""))
+			if err != nil {
 				return err
 			}
 
-			// Set up admin workstation if requested, with its own key for SSH to the nodes
-			var adminPubKey string
-			if adminWorkstation {
-				secImage := imgMgr.FindSecurityRootfs()
-				if secImage == "" {
-					return fmt.Errorf("--admin-workstation requires a security-* rootfs image (none found, run 'vmm image pull' first)")
-				}
-				key, err := sshkey.GenerateClusterKeyPair(paths.SSH, name)
-				if err != nil {
-					return fmt.Errorf("failed to create cluster admin SSH key: %w", err)
-				}
-				adminPubKey = key
-				fmt.Printf("Admin workstation enabled: %s (image: %s)\n", cl.AdminVM, secImage)
-			}
-
-			// Save cluster config
-			if err := cl.Save(paths.Clusters); err != nil {
-				return fmt.Errorf("failed to save cluster config: %w", err)
-			}
-
 			if isOpenShift {
-				fmt.Printf("Creating OpenShift cluster '%s' (MicroShift %s, single-node)\n", name, openshiftVersion)
+				fmt.Printf("Creating OpenShift cluster '%s' (MicroShift %s, single-node)\n", name, cl.OpenShiftVer)
 			} else {
 				version := cl.K8sVersion
 				if version == "" {
 					version = "(from image)"
 				}
 				fmt.Printf("Creating cluster '%s' with Kubernetes %s (%d control-plane + %d workers)\n",
-					name, version, 1, workers)
+					name, version, 1, len(cl.WorkerVMs))
+			}
+			for _, v := range vms {
+				fmt.Printf("  Created VM '%s'\n", v.Name)
 			}
 
-			// Create all VMs (cluster nodes + admin if enabled)
-			allVMs := cl.AllVMs()
-			for _, vmName := range allVMs {
-				newVM := vm.NewVM(vmName)
-				if vmName == cl.AdminVM {
-					secImage := imgMgr.FindSecurityRootfs()
-					newVM.CPUs = 2
-					newVM.MemoryMB = 4096
-					newVM.DiskSizeMB = 20480
-					newVM.Image = secImage
-					newVM.Kernel = ""
-				} else {
-					newVM.CPUs = cl.CPUs
-					newVM.MemoryMB = cl.MemoryMB
-					newVM.DiskSizeMB = cl.DiskSizeMB
-					newVM.Image = cl.Image
-					newVM.Kernel = cl.Kernel
-				}
-				newVM.MacAddress = newVM.GenerateMacAddress()
-				newVM.TapDevice = network.GenerateTapName(newVM.ID)
-				newVM.SSHPublicKey = sshPubKey
-				if vmName != cl.AdminVM {
-					newVM.SSHPublicKey = sshkey.JoinKeys(sshPubKey, adminPubKey)
-				}
-				newVM.SocketPath = fmt.Sprintf("%s/%s.sock", paths.Sockets, vmName)
-				cl.ConfigureNodeVM(newVM)
-
-				if err := newVM.Save(paths.VMs); err != nil {
-					return fmt.Errorf("failed to save VM '%s': %w", vmName, err)
-				}
-				fmt.Printf("  Created VM '%s'\n", vmName)
+			if err := lifecycle.ProvisionCluster(cfg, cl, nil, cliOptions("")); err != nil {
+				return fmt.Errorf("cluster '%s' not ready: %w\nVMs are left running for debugging. Use 'vmm cluster delete %s -f' to clean up", name, err, name)
 			}
-
-			// Start all VMs
-			fmt.Println("Starting all VMs...")
-			var nodeInfos []cluster.NodeInfo
-			var adminIP string
-			for _, vmName := range allVMs {
-				ip, err := startClusterVM(vmName)
-				if err != nil {
-					cl.SetError(fmt.Sprintf("failed to start VM %s: %v", vmName, err))
-					cl.Save(paths.Clusters)
-					return fmt.Errorf("failed to start VM '%s': %w", vmName, err)
-				}
-				if vmName == cl.AdminVM {
-					adminIP = ip
-				} else {
-					nodeInfos = append(nodeInfos, cluster.NodeInfo{Name: vmName, IP: ip})
-				}
-				fmt.Printf("  Started VM '%s' (%s)\n", vmName, ip)
-			}
-
-			// Provision the cluster (admin VM is excluded from provisioning)
-			if isOpenShift {
-				fmt.Println("\nProvisioning OpenShift cluster...")
-			} else {
-				fmt.Println("\nProvisioning Kubernetes cluster...")
-			}
-			sshKeys := cluster.SSHKeys(sshPrivateKeyPath, paths.SSH)
-			if err := cluster.ProvisionCluster(cl, sshKeys, nodeInfos); err != nil {
-				cl.SetError(fmt.Sprintf("provisioning failed: %v", err))
-				cl.Save(paths.Clusters)
-				return fmt.Errorf("cluster provisioning failed: %w\nVMs are left running for debugging. Use 'vmm cluster delete %s -f' to clean up", err, name)
-			}
-
-			// Extract and merge kubeconfig
-			fmt.Println("Configuring kubeconfig...")
-			cpClient, err := cluster.WaitForSSH(cl.ControlPlaneIP, sshKeys, 30*time.Second)
-			if err != nil {
-				cl.SetError(fmt.Sprintf("failed to connect for kubeconfig: %v", err))
-				cl.Save(paths.Clusters)
-				return fmt.Errorf("failed to connect to control plane for kubeconfig: %w", err)
-			}
-			defer cpClient.Close()
-
-			var kubeconfigYAML string
-			if isOpenShift {
-				kubeconfigYAML, err = cluster.ExtractMicroShiftKubeconfig(cpClient, cl.ControlPlaneIP)
-			} else {
-				kubeconfigYAML, err = cluster.ExtractKubeconfig(cpClient)
-			}
-			if err != nil {
-				cl.SetError(fmt.Sprintf("failed to extract kubeconfig: %v", err))
-				cl.Save(paths.Clusters)
-				return fmt.Errorf("failed to extract kubeconfig: %w", err)
-			}
-
-			if err := cluster.MergeKubeconfig(name, kubeconfigYAML); err != nil {
-				cl.SetError(fmt.Sprintf("failed to merge kubeconfig: %v", err))
-				cl.Save(paths.Clusters)
-				return fmt.Errorf("failed to merge kubeconfig: %w", err)
-			}
-
-			// Copy kubeconfig to admin workstation
-			if cl.AdminVM != "" && adminIP != "" {
-				fmt.Printf("Copying kubeconfig to admin workstation %s...\n", cl.AdminVM)
-				if err := cluster.CopyKubeconfigToVM(adminIP, sshKeys, kubeconfigYAML, cl.ControlPlaneIP); err != nil {
-					fmt.Printf("Warning: failed to copy kubeconfig to admin workstation: %v\n", err)
-				} else {
-					fmt.Println("Kubeconfig copied to admin workstation at /root/.kube/config")
-				}
-				fmt.Printf("Installing node SSH access on admin workstation %s...\n", cl.AdminVM)
-				if err := cluster.InstallAdminKey(adminIP, sshKeys, sshkey.ClusterKeyPath(paths.SSH, name), name, nodeInfos); err != nil {
-					fmt.Printf("Warning: failed to install node SSH access on admin workstation: %v\n", err)
-				} else {
-					fmt.Println("Admin workstation can SSH to the cluster nodes as root (e.g. ssh " + cl.ControlPlaneVM + ")")
-				}
-			}
-
-			cl.State = cluster.StateRunning
-			cl.Save(paths.Clusters)
 
 			fmt.Printf("\nCluster '%s' is ready!\n", name)
 			if isOpenShift {
@@ -428,7 +177,9 @@ func clusterCreateCmd() *cobra.Command {
 			}
 			fmt.Printf("  Context: vmm-%s\n", name)
 			if cl.AdminVM != "" {
-				fmt.Printf("  Admin workstation: %s (%s)\n", cl.AdminVM, adminIP)
+				if admin, err := vm.Load(paths.VMs, cl.AdminVM); err == nil {
+					fmt.Printf("  Admin workstation: %s (%s), with kubeconfig and SSH to the nodes\n", cl.AdminVM, admin.IPAddress)
+				}
 			}
 			fmt.Printf("\nUse: kubectl --context vmm-%s get nodes\n", name)
 
@@ -447,7 +198,7 @@ func clusterCreateCmd() *cobra.Command {
 	cmd.Flags().IntVar(&memory, "memory", 4096, "Memory per node in MB")
 	cmd.Flags().IntVar(&disk, "disk", 10240, "Disk per node in MB")
 	cmd.Flags().StringVar(&k8sVersion, "k8s-version", "", "Kubernetes version (kubeadm only): exact (1.36.5), or MAJOR.MINOR for its newest patch (default: newest "+cluster.DefaultK8sMinor+" patch, or the version of --image)")
-	cmd.Flags().StringVar(&openshiftVersion, "openshift-version", "4.20", "OpenShift/MicroShift major.minor version (openshift only)")
+	cmd.Flags().StringVar(&openshiftVersion, "openshift-version", lifecycle.DefaultOpenShiftVersion, "OpenShift/MicroShift major.minor version (openshift only)")
 	cmd.Flags().StringVar(&sshKeyPath, "ssh-key", "", "Path to SSH public key to add to the nodes (its private key, if present, is used for provisioning)")
 	cmd.Flags().StringVar(&imageName, "image", "", "Name of rootfs image to use")
 	cmd.Flags().StringVar(&kernelName, "kernel", "", "Name of kernel to use")
@@ -463,19 +214,6 @@ func clusterCreateCmd() *cobra.Command {
 	})
 
 	return cmd
-}
-
-func startClusterVM(vmName string) (string, error) {
-	existingVM, err := vm.Load(cfg.GetPaths().VMs, vmName)
-	if err != nil {
-		return "", fmt.Errorf("VM '%s' not found", vmName)
-	}
-	if err := lifecycle.Start(cfg, existingVM, lifecycle.Options{
-		Warn: func(msg string) { fmt.Printf("  Warning: %s\n", msg) },
-	}); err != nil {
-		return "", err
-	}
-	return existingVM.IPAddress, nil
 }
 
 func clusterDeleteCmd() *cobra.Command {
@@ -504,66 +242,8 @@ func clusterDeleteCmd() *cobra.Command {
 
 			fmt.Printf("Deleting cluster '%s'...\n", name)
 
-			// Delete all VMs
-			netMgr := network.NewManager(cfg.BridgeName, cfg.Subnet, cfg.Gateway, cfg.HostInterface)
-			imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
-
-			var deleteErrors []string
-			for _, vmName := range cl.AllVMs() {
-				existingVM, err := vm.Load(paths.VMs, vmName)
-				if err != nil {
-					fmt.Printf("  Warning: VM '%s' not found, skipping\n", vmName)
-					continue
-				}
-
-				hypervisor.UpdateVMState(existingVM)
-				if existingVM.State == vm.StateRunning {
-					fmt.Printf("  Stopping VM '%s'...\n", vmName)
-					ctx := context.Background()
-					if err := hypervisor.Terminate(ctx, existingVM); err != nil {
-						// Keep the VM's state file so the surviving process
-						// stays traceable instead of being orphaned.
-						fmt.Printf("  Warning: %v; keeping VM '%s'\n", err, vmName)
-						existingVM.State = vm.StateError
-						if saveErr := existingVM.Save(paths.VMs); saveErr != nil {
-							fmt.Printf("  Warning: failed to save VM state: %v\n", saveErr)
-						}
-						deleteErrors = append(deleteErrors, vmName)
-						continue
-					}
-				}
-
-				if existingVM.TapDevice != "" && netMgr.TapExists(existingVM.TapDevice) {
-					netMgr.DeleteTap(existingVM.TapDevice)
-				}
-				imgMgr.DeleteVMRootfs(vmName, paths.VMs)
-
-				if len(existingVM.Mounts) > 0 {
-					mountMgr := mount.NewManager(paths.Mounts)
-					mountMgr.DeleteAllMountImages(vmName, existingVM.Mounts)
-				}
-
-				os.Remove(existingVM.SocketPath)
-				vm.Delete(paths.VMs, vmName)
-				fmt.Printf("  Deleted VM '%s'\n", vmName)
-			}
-
-			if len(deleteErrors) > 0 {
-				return fmt.Errorf("could not stop VMs %v; cluster '%s' not deleted", deleteErrors, name)
-			}
-
-			// Remove kubeconfig context
-			if err := cluster.RemoveKubeconfigContext(name); err != nil {
-				fmt.Printf("Warning: failed to remove kubeconfig context: %v\n", err)
-			}
-
-			if err := sshkey.RemoveClusterKeyPair(paths.SSH, name); err != nil {
-				fmt.Printf("Warning: failed to remove cluster admin SSH key: %v\n", err)
-			}
-
-			// Delete cluster config
-			if err := cluster.Delete(paths.Clusters, name); err != nil {
-				return fmt.Errorf("failed to delete cluster config: %w", err)
+			if _, err := lifecycle.DeleteCluster(cfg, cl, cliOptions("  ")); err != nil {
+				return err
 			}
 
 			fmt.Printf("Cluster '%s' deleted\n", name)
@@ -641,20 +321,9 @@ func clusterKubeconfigCmd() *cobra.Command {
 				return fmt.Errorf("cluster '%s' has no control plane IP (not yet started?)", name)
 			}
 
-			cpClient, err := cluster.WaitForSSH(cl.ControlPlaneIP, clusterSSHKeys(cl, paths.SSH), 30*time.Second)
+			kubeconfigYAML, err := cluster.FetchKubeconfig(cl, lifecycle.ClusterSSHKeys(cfg, cl))
 			if err != nil {
-				return fmt.Errorf("failed to connect to control plane: %w", err)
-			}
-			defer cpClient.Close()
-
-			var kubeconfigYAML string
-			if cl.Distro == cluster.DistroOpenShift {
-				kubeconfigYAML, err = cluster.ExtractMicroShiftKubeconfig(cpClient, cl.ControlPlaneIP)
-			} else {
-				kubeconfigYAML, err = cluster.ExtractKubeconfig(cpClient)
-			}
-			if err != nil {
-				return fmt.Errorf("failed to extract kubeconfig: %w", err)
+				return err
 			}
 
 			if err := cluster.MergeKubeconfig(name, kubeconfigYAML); err != nil {

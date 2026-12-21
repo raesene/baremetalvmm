@@ -79,6 +79,27 @@ func RewriteServerURL(kubeconfigYAML, ip string) (string, error) {
 	return string(out), nil
 }
 
+// FetchKubeconfig reads a provisioned cluster's kubeconfig, usable from the
+// host, off its control plane.
+func FetchKubeconfig(cl *Cluster, sshKeys []string) (string, error) {
+	client, err := WaitForSSH(cl.ControlPlaneIP, sshKeys, 30*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("failed to connect to control plane for kubeconfig: %w", err)
+	}
+	defer client.Close()
+
+	var kubeconfig string
+	if cl.Distro == DistroOpenShift {
+		kubeconfig, err = ExtractMicroShiftKubeconfig(client, cl.ControlPlaneIP)
+	} else {
+		kubeconfig, err = ExtractKubeconfig(client)
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to extract kubeconfig: %w", err)
+	}
+	return kubeconfig, nil
+}
+
 // loadKubeconfig reads the kubeconfig at path, or returns an empty one if the
 // file doesn't exist. Any other problem is an error: the file is about to be
 // rewritten, which would destroy contents that couldn't be read.
@@ -188,9 +209,13 @@ func RemoveKubeconfigContext(clusterName string) error {
 		return nil
 	}
 
+	before := len(kc.Clusters) + len(kc.Contexts) + len(kc.Users)
 	kc.Clusters = filterClusters(kc.Clusters, contextName)
 	kc.Contexts = filterContexts(kc.Contexts, contextName)
 	kc.Users = filterUsers(kc.Users, contextName)
+	if len(kc.Clusters)+len(kc.Contexts)+len(kc.Users) == before {
+		return nil // never merged into this file, so leave it as it is
+	}
 	if kc.CurrentContext == contextName {
 		kc.CurrentContext = ""
 		if len(kc.Contexts) > 0 {

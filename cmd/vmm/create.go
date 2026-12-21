@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/raesene/baremetalvmm/internal/config"
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
-	"github.com/raesene/baremetalvmm/internal/image"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/mount"
 	"github.com/raesene/baremetalvmm/internal/network"
@@ -41,18 +41,6 @@ func createCmd() *cobra.Command {
 			name := args[0]
 			if err := validate.VMName(name); err != nil {
 				return err
-			}
-
-			// Ensure directories exist
-			if err := cfg.EnsureDirectories(); err != nil {
-				return fmt.Errorf("failed to create directories: %w", err)
-			}
-
-			paths := cfg.GetPaths()
-
-			// Check if VM already exists
-			if vm.Exists(paths.VMs, name) {
-				return fmt.Errorf("VM '%s' already exists", name)
 			}
 
 			// Resolve values: CLI flag → config default → hardcoded fallback
@@ -106,50 +94,6 @@ func createCmd() *cobra.Command {
 				dnsServers = defaults.DNSServers
 			}
 
-			// Validate resource bounds
-			if err := validate.CPUs(cpus); err != nil {
-				return err
-			}
-			if err := validate.MemoryMB(memory); err != nil {
-				return err
-			}
-			if err := validate.DiskSizeMB(disk); err != nil {
-				return err
-			}
-			for _, dns := range dnsServers {
-				if err := validate.DNSServer(dns); err != nil {
-					return err
-				}
-			}
-			if restrictLocal {
-				if err := lifecycle.CheckRestrictedDNS(dnsServers); err != nil {
-					return err
-				}
-			}
-
-			// Create image manager for validation
-			imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
-
-			var err error
-			backend, kernelName, err = lifecycle.ChooseBackend(imgMgr, backend, nested, kernelName)
-			if err != nil {
-				return err
-			}
-
-			// Validate image exists if specified
-			if imageName != "" {
-				if !imgMgr.ImageExists(imageName) {
-					return fmt.Errorf("image '%s' not found. Use 'vmm image list' to see available images", imageName)
-				}
-			}
-
-			// Validate kernel exists if specified
-			if kernelName != "" {
-				if !imgMgr.KernelExists(kernelName) {
-					return fmt.Errorf("kernel '%s' not found. Use 'vmm kernel list' to see available kernels", kernelName)
-				}
-			}
-
 			// Parse mount specifications
 			var vmMounts []vm.Mount
 			for _, mountSpec := range mounts {
@@ -164,38 +108,32 @@ func createCmd() *cobra.Command {
 				vmMounts = append(vmMounts, *parsedMount)
 			}
 
-			// Create new VM
-			newVM := vm.NewVM(name)
-			newVM.CPUs = cpus
-			newVM.MemoryMB = memory
-			newVM.DiskSizeMB = disk
-			newVM.Image = imageName
-			newVM.Kernel = kernelName
-			newVM.MacAddress = newVM.GenerateMacAddress()
-			newVM.TapDevice = network.GenerateTapName(newVM.ID)
-			newVM.DNSServers = dnsServers
-			newVM.Mounts = vmMounts
-			newVM.AutoStart = !noAutostart
-			newVM.Backend = backend
-			newVM.Nested = nested
-			newVM.RestrictLocalNetworks = restrictLocal
-
-			// Set paths
-			newVM.SocketPath = fmt.Sprintf("%s/%s.sock", paths.Sockets, name)
-
 			// Read SSH public key if provided
+			var sshPubKey string
 			if sshKeyPath != "" {
-				sshKeyPath = expandHomePath(sshKeyPath)
+				sshKeyPath = config.ExpandHome(sshKeyPath)
 				keyData, err := os.ReadFile(sshKeyPath)
 				if err != nil {
 					return fmt.Errorf("failed to read SSH public key from %s: %w", sshKeyPath, err)
 				}
-				newVM.SSHPublicKey = string(keyData)
+				sshPubKey = string(keyData)
 			}
 
-			// Save VM config
-			if err := newVM.Save(paths.VMs); err != nil {
-				return fmt.Errorf("failed to save VM config: %w", err)
+			newVM, err := lifecycle.CreateVM(cfg, lifecycle.VMSpec{
+				Name:                  name,
+				Resources:             lifecycle.Resources{CPUs: cpus, MemoryMB: memory, DiskSizeMB: disk},
+				Image:                 imageName,
+				Kernel:                kernelName,
+				Backend:               backend,
+				Nested:                nested,
+				RestrictLocalNetworks: restrictLocal,
+				NoAutoStart:           noAutostart,
+				DNSServers:            dnsServers,
+				SSHPublicKey:          sshPubKey,
+				Mounts:                vmMounts,
+			})
+			if err != nil {
+				return err
 			}
 
 			fmt.Printf("Created VM '%s' (ID: %s)\n", name, newVM.ID)

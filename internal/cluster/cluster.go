@@ -72,13 +72,13 @@ type Cluster struct {
 	Nested bool `json:"nested,omitempty"`
 }
 
+// NormalizeCNI lowercases a CNI name and fills in the default. Unknown names
+// are kept, for validate.CNI to refuse.
 func NormalizeCNI(s string) string {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case CNICalico:
-		return CNICalico
-	default:
-		return CNICilium
+	if s = strings.ToLower(strings.TrimSpace(s)); s != "" {
+		return s
 	}
+	return CNICilium
 }
 
 func NewCluster(name string, workers int, k8sVersion, distro, cni string) *Cluster {

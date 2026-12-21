@@ -1,9 +1,7 @@
 package main
 
 import (
-	"context"
 	"fmt"
-	"sync"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
@@ -80,37 +78,12 @@ func autostopCmd() *cobra.Command {
 				}
 			}
 
-			// Stop the VMs in parallel: each one gets up to 30s to shut down
-			// cleanly, and one at a time a busy host would outlast systemd's
-			// stop timeout and have the rest killed.
-			errs := make([]error, len(running))
-			var wg sync.WaitGroup
-			for i, v := range running {
-				fmt.Printf("Stopping VM '%s'...\n", v.Name)
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					errs[i] = hypervisor.Terminate(context.Background(), v)
-				}()
-			}
-			wg.Wait()
-
-			// Port forwards and state afterwards, one VM at a time: iptables
-			// calls can't safely overlap.
-			netMgr := newNetManager()
 			stopped := 0
-			for i, v := range running {
-				if errs[i] != nil {
-					fmt.Printf("Warning: %v\n", errs[i])
-					v.State = vm.StateError
-					if saveErr := v.Save(paths.VMs); saveErr != nil {
-						fmt.Printf("Warning: failed to save VM state: %v\n", saveErr)
-					}
+			for _, err := range lifecycle.StopAll(cfg, running, cliOptions("")) {
+				if err != nil {
+					fmt.Printf("Warning: %v\n", err)
 					continue
 				}
-				clearPortForwards(netMgr, v)
-				v.State = vm.StateStopped
-				v.Save(paths.VMs)
 				stopped++
 			}
 
