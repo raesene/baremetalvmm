@@ -7,10 +7,12 @@
 #
 # Usage: build-rootfs.sh --name <name> [--output <dir>] [--size <MB>] [--base-image <image>]
 #
-# Requires: Docker, root, mkfs.ext4, tar, mount, chroot
+# Requires: Docker, root, mkfs.ext4, tar, mount, chroot, unshare
 #
 
 set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Default values
 OUTPUT_DIR="/var/lib/vmm/images/rootfs"
@@ -64,20 +66,12 @@ cleanup() {
     local exit_code=$?
 
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
-        local rootfs_dir="$TMP_DIR/rootfs"
         local mount_point="$TMP_DIR/mnt"
 
         # Unmount ext4 image if mounted
         if mountpoint -q "$mount_point" 2>/dev/null; then
-            umount "$mount_point" 2>/dev/null || umount -l "$mount_point" 2>/dev/null || true
+            umount "$mount_point" || umount -l "$mount_point" || log_warn "Failed to unmount $mount_point"
         fi
-
-        # Unmount chroot bind mounts in reverse order
-        for mnt in "$rootfs_dir/sys" "$rootfs_dir/proc" "$rootfs_dir/dev/pts" "$rootfs_dir/dev"; do
-            if mountpoint -q "$mnt" 2>/dev/null; then
-                umount -l "$mnt" 2>/dev/null || true
-            fi
-        done
 
         # Remove container if it exists
         if [ -n "$CONTAINER_ID" ]; then
@@ -86,7 +80,8 @@ cleanup() {
 
         if [ "$CLEANUP" = true ]; then
             log_info "Cleaning up temporary directory..."
-            rm -rf "$TMP_DIR"
+            # Never delete through a mount that is still there
+            rm -rf --one-file-system "$TMP_DIR" || log_warn "Failed to remove $TMP_DIR"
         else
             log_info "Temporary directory preserved at: $TMP_DIR"
         fi
@@ -101,7 +96,7 @@ check_dependencies() {
     local missing=()
 
     # Check for required commands
-    local commands=("docker" "mkfs.ext4" "tar" "mount" "chroot")
+    local commands=("docker" "mkfs.ext4" "tar" "mount" "chroot" "unshare")
     for cmd in "${commands[@]}"; do
         if ! command -v "$cmd" &>/dev/null; then
             missing+=("$cmd")
@@ -153,15 +148,9 @@ configure_rootfs() {
     log_info "Configuring rootfs for Firecracker..."
 
     # Create necessary directories
-    for dir in dev dev/pts proc sys run tmp var/run var/log; do
+    for dir in dev proc sys run tmp var/run var/log; do
         mkdir -p "$rootfs_dir/$dir"
     done
-
-    # Mount required filesystems for chroot
-    mount --bind /dev "$rootfs_dir/dev"
-    mount --bind /dev/pts "$rootfs_dir/dev/pts"
-    mount -t proc proc "$rootfs_dir/proc"
-    mount -t sysfs sysfs "$rootfs_dir/sys"
 
     # Copy resolv.conf for DNS during package installation
     rm -f "$rootfs_dir/etc/resolv.conf"
@@ -172,7 +161,7 @@ configure_rootfs() {
     log_info "Installing systemd, openssh-server, and networking tools..."
     log_info "This may take a few minutes..."
 
-    chroot "$rootfs_dir" /bin/bash -c "
+    bash "$SCRIPT_DIR/rootfs-chroot.sh" "$rootfs_dir" /bin/bash -c "
         export DEBIAN_FRONTEND=noninteractive
         export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -188,12 +177,6 @@ configure_rootfs() {
         apt-get clean
         rm -rf /var/lib/apt/lists/*
     "
-
-    # Unmount chroot filesystems
-    umount "$rootfs_dir/sys"
-    umount "$rootfs_dir/proc"
-    umount "$rootfs_dir/dev/pts"
-    umount "$rootfs_dir/dev"
 
     # Configure serial console on ttyS0
     log_info "Configuring serial console..."
@@ -302,7 +285,7 @@ create_ext4_image() {
 
     # Copy files preserving permissions
     log_info "Copying files into image..."
-    tar -cf - -C "$source_dir" . | tar -xf - -C "$mount_point"
+    tar --one-file-system -cf - -C "$source_dir" . | tar -xf - -C "$mount_point"
 
     # Unmount
     umount "$mount_point"

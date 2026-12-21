@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -93,7 +94,7 @@ func (m *Manager) CreateMountImage(mount *vm.Mount, vmName string) error {
 }
 
 // SyncMountImage refreshes a mount image from the host directory
-func (m *Manager) SyncMountImage(mount *vm.Mount, vmName string) error {
+func (m *Manager) SyncMountImage(mount *vm.Mount, vmName string) (err error) {
 	if mount.ImagePath == "" {
 		mount.ImagePath = m.GetMountImagePath(vmName, mount.GuestTag)
 	}
@@ -168,7 +169,7 @@ func (m *Manager) SyncMountImage(mount *vm.Mount, vmName string) error {
 	if output, err := mountCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to mount image: %w: %s", err, string(output))
 	}
-	defer exec.Command("umount", mountPoint).Run()
+	defer func() { err = errors.Join(err, unmountImage(mountPoint)) }()
 
 	// Remove all files from the image (except lost+found)
 	entries, err := os.ReadDir(mountPoint)
@@ -229,8 +230,17 @@ func (m *Manager) GetMountImagePath(vmName, guestTag string) string {
 	return filepath.Join(m.MountsDir, fmt.Sprintf("%s-%s.ext4", vmName, guestTag))
 }
 
+// unmountImage unmounts a mount image. A failure matters: the image must not be
+// attached to a VM while the host still has it mounted.
+func unmountImage(mountPoint string) error {
+	if output, err := exec.Command("umount", mountPoint).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to unmount image: %w: %s", err, output)
+	}
+	return nil
+}
+
 // copyFilesToImage mounts an image and copies files into it
-func (m *Manager) copyFilesToImage(srcDir, imagePath string) error {
+func (m *Manager) copyFilesToImage(srcDir, imagePath string) (err error) {
 	// Create mount point
 	mountPoint, err := os.MkdirTemp("", "vmm-mount-*")
 	if err != nil {
@@ -243,7 +253,7 @@ func (m *Manager) copyFilesToImage(srcDir, imagePath string) error {
 	if output, err := mountCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to mount image: %w: %s", err, string(output))
 	}
-	defer exec.Command("umount", mountPoint).Run()
+	defer func() { err = errors.Join(err, unmountImage(mountPoint)) }()
 
 	// Copy files using tar to preserve permissions and special files
 	tarCreate := exec.Command("tar", "-cf", "-", "-C", srcDir, ".")

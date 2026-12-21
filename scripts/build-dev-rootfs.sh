@@ -7,7 +7,7 @@
 #
 # Usage: build-dev-rootfs.sh --name <name> [--output <dir>] [--size <MB>] [--base-image <image>]
 #
-# Requires: Docker, root, mkfs.ext4, tar, mount, chroot, curl, git
+# Requires: Docker, root, mkfs.ext4, tar, mount, chroot, unshare, curl, git
 #
 # === Adding or updating tools ===
 #
@@ -85,20 +85,12 @@ cleanup() {
     local exit_code=$?
 
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
-        local rootfs_dir="$TMP_DIR/rootfs"
         local mount_point="$TMP_DIR/mnt"
 
         # Unmount ext4 image if mounted
         if mountpoint -q "$mount_point" 2>/dev/null; then
-            umount "$mount_point" 2>/dev/null || umount -l "$mount_point" 2>/dev/null || true
+            umount "$mount_point" || umount -l "$mount_point" || log_warn "Failed to unmount $mount_point"
         fi
-
-        # Unmount chroot bind mounts in reverse order
-        for mnt in "$rootfs_dir/sys" "$rootfs_dir/proc" "$rootfs_dir/dev/pts" "$rootfs_dir/dev"; do
-            if mountpoint -q "$mnt" 2>/dev/null; then
-                umount -l "$mnt" 2>/dev/null || true
-            fi
-        done
 
         # Remove container if it exists
         if [ -n "$CONTAINER_ID" ]; then
@@ -107,7 +99,8 @@ cleanup() {
 
         if [ "$CLEANUP" = true ]; then
             log_info "Cleaning up temporary directory..."
-            rm -rf "$TMP_DIR"
+            # Never delete through a mount that is still there
+            rm -rf --one-file-system "$TMP_DIR" || log_warn "Failed to remove $TMP_DIR"
         else
             log_info "Temporary directory preserved at: $TMP_DIR"
         fi
@@ -120,7 +113,7 @@ check_dependencies() {
     log_info "Checking dependencies..."
 
     local missing=()
-    local commands=("docker" "mkfs.ext4" "tar" "mount" "chroot" "curl" "git")
+    local commands=("docker" "mkfs.ext4" "tar" "mount" "chroot" "unshare" "curl" "git")
     for cmd in "${commands[@]}"; do
         if ! command -v "$cmd" &>/dev/null; then
             missing+=("$cmd")
@@ -170,22 +163,16 @@ install_apt_packages() {
     log_info "Installing APT packages (base system, development tools)..."
     log_info "This may take several minutes..."
 
-    # Mount required filesystems for chroot
-    for dir in dev dev/pts proc sys run tmp var/run var/log; do
+    for dir in dev proc sys run tmp var/run var/log; do
         mkdir -p "$rootfs_dir/$dir"
     done
-
-    mount --bind /dev "$rootfs_dir/dev"
-    mount --bind /dev/pts "$rootfs_dir/dev/pts"
-    mount -t proc proc "$rootfs_dir/proc"
-    mount -t sysfs sysfs "$rootfs_dir/sys"
 
     # Copy resolv.conf for DNS during package installation
     rm -f "$rootfs_dir/etc/resolv.conf"
     cp /etc/resolv.conf "$rootfs_dir/etc/resolv.conf" 2>/dev/null || \
         echo "nameserver 8.8.8.8" > "$rootfs_dir/etc/resolv.conf"
 
-    chroot "$rootfs_dir" /bin/bash -c "
+    bash "$SCRIPT_DIR/rootfs-chroot.sh" "$rootfs_dir" /bin/bash -c "
         export DEBIAN_FRONTEND=noninteractive
         export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -252,12 +239,6 @@ install_apt_packages() {
         rm -rf /var/lib/apt/lists/*
     "
 
-    # Unmount chroot filesystems
-    umount "$rootfs_dir/sys"
-    umount "$rootfs_dir/proc"
-    umount "$rootfs_dir/dev/pts"
-    umount "$rootfs_dir/dev"
-
     log_info "APT packages installed successfully"
 }
 
@@ -286,21 +267,13 @@ GOEOF
 
     # pi coding agent (installed via npm inside chroot, needs Node.js)
     log_info "  Installing pi coding agent..."
-    mount --bind /dev "$rootfs_dir/dev"
-    mount --bind /dev/pts "$rootfs_dir/dev/pts"
-    mount -t proc proc "$rootfs_dir/proc"
-    mount -t sysfs sysfs "$rootfs_dir/sys"
     rm -f "$rootfs_dir/etc/resolv.conf"
     cp /etc/resolv.conf "$rootfs_dir/etc/resolv.conf" 2>/dev/null || \
         echo "nameserver 8.8.8.8" > "$rootfs_dir/etc/resolv.conf"
-    chroot "$rootfs_dir" /bin/bash -c "
+    bash "$SCRIPT_DIR/rootfs-chroot.sh" "$rootfs_dir" /bin/bash -c "
         export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
         npm install -g --ignore-scripts @earendil-works/pi-coding-agent
     "
-    umount "$rootfs_dir/sys"
-    umount "$rootfs_dir/proc"
-    umount "$rootfs_dir/dev/pts"
-    umount "$rootfs_dir/dev"
 
     # starship
     log_info "  Installing starship (latest)..."
@@ -463,7 +436,7 @@ create_ext4_image() {
     mount -o loop "$image_path" "$mount_point"
 
     log_info "Copying files into image..."
-    tar -cf - -C "$source_dir" . | tar -xf - -C "$mount_point"
+    tar --one-file-system -cf - -C "$source_dir" . | tar -xf - -C "$mount_point"
 
     umount "$mount_point"
 

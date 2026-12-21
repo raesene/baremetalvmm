@@ -10,6 +10,7 @@ on:
   push:
     paths:
       - 'scripts/build-rootfs.sh'
+      - 'scripts/rootfs-chroot.sh'
       - '.github/workflows/build-rootfs.yml'
     branches:
       - main
