@@ -143,7 +143,8 @@ func (s *Server) setupRouter() {
 
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.RealIP)
+	// No middleware.RealIP: it trusts X-Forwarded-For from any client, which
+	// would let one get past the login rate limit by varying the header.
 	r.Use(s.securityHeaders)
 
 	// Static files

@@ -161,7 +161,7 @@ func (m *Manager) SyncMountImage(mount *vm.Mount, vmName string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create mount point: %w", err)
 	}
-	defer os.RemoveAll(mountPoint)
+	defer os.Remove(mountPoint) // not RemoveAll: if umount fails, the image is still mounted here
 
 	// Mount the image
 	mountCmd := exec.Command("mount", "-o", "loop", mount.ImagePath, mountPoint)
@@ -236,7 +236,7 @@ func (m *Manager) copyFilesToImage(srcDir, imagePath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create mount point: %w", err)
 	}
-	defer os.RemoveAll(mountPoint)
+	defer os.Remove(mountPoint) // not RemoveAll: if umount fails, the image is still mounted here
 
 	// Mount the image
 	mountCmd := exec.Command("mount", "-o", "loop", imagePath, mountPoint)

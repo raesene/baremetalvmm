@@ -74,7 +74,12 @@ func (m *Manager) ImportDockerImage(dockerImage, imageName string, sizeMB int) e
 	if err := tarCmd.Wait(); err != nil {
 		return fmt.Errorf("failed to extract export: %w", err)
 	}
-	removeContainerMarkers(exportDir)
+	exportRoot, err := os.OpenRoot(exportDir)
+	if err != nil {
+		return fmt.Errorf("failed to open export: %w", err)
+	}
+	removeContainerMarkers(exportRoot)
+	_ = exportRoot.Close()
 
 	// Step 2: Install systemd and SSH if not present
 	fmt.Println("  Configuring rootfs for Firecracker...")
@@ -321,7 +326,7 @@ func createExt4Image(imagePath, sourceDir string, sizeMB int) error {
 		os.Remove(imagePath)
 		return fmt.Errorf("failed to create mount point: %w", err)
 	}
-	defer os.RemoveAll(mountPoint)
+	defer os.Remove(mountPoint) // not RemoveAll: if umount fails, the image is still mounted here
 
 	mountCmd := exec.Command("mount", "-o", "loop", imagePath, mountPoint)
 	if output, err := mountCmd.CombinedOutput(); err != nil {
@@ -358,16 +363,6 @@ func containerEngine() (string, error) {
 		}
 	}
 	return "", errors.New("image import needs docker or podman, and neither was found in PATH")
-}
-
-// removeContainerMarkers deletes the files docker (/.dockerenv) and podman
-// (/run/.containerenv) add to every exported container. Left in a rootfs they
-// make systemd-detect-virt report a container inside the VM, so systemd skips
-// container-unsafe setup such as mounting securityfs, and AppArmor won't start.
-func removeContainerMarkers(rootfsDir string) {
-	for _, marker := range []string{".dockerenv", "run/.containerenv"} {
-		os.Remove(filepath.Join(rootfsDir, marker))
-	}
 }
 
 // runCmdOutput runs a command and returns its output
@@ -712,6 +707,9 @@ func (m *Manager) GetDefaultRootfsPath() string {
 	return filepath.Join(m.RootfsDir, DefaultRootfsName)
 }
 
+// rootfsTmpSuffix marks a VM rootfs that is still being copied.
+const rootfsTmpSuffix = ".tmp"
+
 // CreateVMRootfs creates a copy of the rootfs for a specific VM with the specified size
 // If imageName is empty, uses the default rootfs; otherwise uses the named image
 func (m *Manager) CreateVMRootfs(vmName string, vmDir string, diskSizeMB int, imageName string) (string, error) {
@@ -722,6 +720,7 @@ func (m *Manager) CreateVMRootfs(vmName string, vmDir string, diskSizeMB int, im
 		srcPath = m.GetDefaultRootfsPath()
 	}
 	dstPath := filepath.Join(vmDir, vmName+".ext4")
+	tmpPath := dstPath + rootfsTmpSuffix
 
 	// Check if VM rootfs already exists
 	if _, err := os.Stat(dstPath); err == nil {
@@ -742,18 +741,22 @@ func (m *Manager) CreateVMRootfs(vmName string, vmDir string, diskSizeMB int, im
 	} else {
 		fmt.Printf("Creating rootfs for VM '%s'...\n", vmName)
 	}
-	if err := copyFile(srcPath, dstPath); err != nil {
+	// Copy and resize under a temporary name. A later start reuses whatever
+	// is at dstPath as is, so a copy that failed or was interrupted part way
+	// must never appear there.
+	if err := copyFile(srcPath, tmpPath); err != nil {
+		os.Remove(tmpPath)
 		return "", fmt.Errorf("failed to copy rootfs: %w", err)
 	}
-
-	// Resize the rootfs if a size was specified. On failure the copy is
-	// removed: a later start would otherwise reuse it as is and boot with
-	// the unresized disk.
 	if diskSizeMB > 0 {
-		if err := GrowRootfs(dstPath, diskSizeMB); err != nil {
-			os.Remove(dstPath)
+		if err := GrowRootfs(tmpPath, diskSizeMB); err != nil {
+			os.Remove(tmpPath)
 			return "", err
 		}
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		os.Remove(tmpPath)
+		return "", fmt.Errorf("failed to move rootfs into place: %w", err)
 	}
 
 	return dstPath, nil
@@ -806,6 +809,7 @@ func unsupportedFeatureHint(output string) string {
 // DeleteVMRootfs removes a VM's rootfs
 func (m *Manager) DeleteVMRootfs(vmName string, vmDir string) error {
 	path := filepath.Join(vmDir, vmName+".ext4")
+	os.Remove(path + rootfsTmpSuffix) // left by an interrupted first start
 	if _, err := os.Stat(path); err == nil {
 		return os.Remove(path)
 	}
@@ -990,10 +994,12 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer dstFile.Close()
 
-	_, err = io.Copy(dstFile, srcFile)
-	return err
+	if _, err := io.Copy(dstFile, srcFile); err != nil {
+		dstFile.Close()
+		return err
+	}
+	return dstFile.Close()
 }
 
 // listFiles returns all files in a directory
@@ -1036,356 +1042,6 @@ func (m *Manager) FindSecurityRootfs() string {
 		}
 	}
 	return latest
-}
-
-// DefaultDNSServers are used when no custom DNS servers are specified
-var DefaultDNSServers = []string{"8.8.8.8", "8.8.4.4", "1.1.1.1"}
-
-// GuestSupport describes what a VM's rootfs offers the guest kernel.
-type GuestSupport struct {
-	// AppArmor is true if the rootfs has apparmor_parser. On an AppArmor
-	// kernel without it, containerd and Docker can't load their profiles
-	// and fail to create containers, so the VM should boot with apparmor=0.
-	AppArmor bool
-}
-
-// PrepareRootfs readies a VM's rootfs for boot and reports what it offers.
-// It removes container markers that images built before v0.17.1 still carry.
-func PrepareRootfs(rootfsPath string) (GuestSupport, error) {
-	mountPoint, err := os.MkdirTemp("", "vmm-rootfs-*")
-	if err != nil {
-		return GuestSupport{}, fmt.Errorf("failed to create mount point: %w", err)
-	}
-	defer os.RemoveAll(mountPoint)
-
-	if output, err := exec.Command("mount", "-o", "loop", rootfsPath, mountPoint).CombinedOutput(); err != nil {
-		return GuestSupport{}, fmt.Errorf("failed to mount rootfs: %w: %s", err, string(output))
-	}
-	defer func() { _ = exec.Command("umount", mountPoint).Run() }()
-
-	return prepareRootfsDir(mountPoint), nil
-}
-
-// prepareRootfsDir is PrepareRootfs on the mounted rootfs at root.
-func prepareRootfsDir(root string) GuestSupport {
-	removeContainerMarkers(root)
-	return GuestSupport{AppArmor: hasGuestFile(root, "usr/sbin/apparmor_parser") || hasGuestFile(root, "sbin/apparmor_parser")}
-}
-
-// hasGuestFile reports whether rel exists in the guest filesystem at root.
-// It doesn't follow symlinks, which in the guest would resolve on the host
-// (on merged-/usr images /sbin is one, and usr/sbin is checked anyway).
-func hasGuestFile(root, rel string) bool {
-	dir := root
-	for _, part := range strings.Split(filepath.Dir(rel), "/") {
-		dir = filepath.Join(dir, part)
-		if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
-			return false
-		}
-	}
-	fi, err := os.Lstat(filepath.Join(root, rel))
-	return err == nil && fi.Mode().IsRegular()
-}
-
-// InjectDNSConfig injects DNS configuration into a rootfs image
-// This mounts the ext4 image and writes /etc/resolv.conf
-// If dnsServers is empty, default public DNS servers are used
-func InjectDNSConfig(rootfsPath string, dnsServers []string) error {
-	// Use defaults if no custom servers specified
-	if len(dnsServers) == 0 {
-		dnsServers = DefaultDNSServers
-	}
-
-	// Create a temporary mount point
-	mountPoint, err := os.MkdirTemp("", "vmm-rootfs-*")
-	if err != nil {
-		return fmt.Errorf("failed to create mount point: %w", err)
-	}
-	defer os.RemoveAll(mountPoint)
-
-	// Mount the rootfs image
-	mountCmd := exec.Command("mount", "-o", "loop", rootfsPath, mountPoint)
-	if output, err := mountCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to mount rootfs: %w: %s", err, string(output))
-	}
-
-	// Ensure we unmount even if there's an error
-	defer func() {
-		umountCmd := exec.Command("umount", mountPoint)
-		umountCmd.Run() // Best effort unmount
-	}()
-
-	// Build resolv.conf content
-	var resolvConf strings.Builder
-	resolvConf.WriteString("# Generated by vmm\n")
-	for _, server := range dnsServers {
-		resolvConf.WriteString(fmt.Sprintf("nameserver %s\n", server))
-	}
-
-	resolvPath := filepath.Join(mountPoint, "etc", "resolv.conf")
-	if err := os.WriteFile(resolvPath, []byte(resolvConf.String()), 0644); err != nil {
-		return fmt.Errorf("failed to write resolv.conf: %w", err)
-	}
-
-	return nil
-}
-
-// MountEntry represents a mount point to add to fstab
-type MountEntry struct {
-	Device    string // e.g., /dev/vdb
-	MountPath string // e.g., /mnt/code
-	ReadOnly  bool
-}
-
-// InjectMountFstab adds mount entries to /etc/fstab in a rootfs image
-// This mounts the rootfs, appends fstab entries, and creates mount directories
-func InjectMountFstab(rootfsPath string, mounts []MountEntry) error {
-	if len(mounts) == 0 {
-		return nil
-	}
-
-	// Create a temporary mount point
-	mountPoint, err := os.MkdirTemp("", "vmm-rootfs-*")
-	if err != nil {
-		return fmt.Errorf("failed to create mount point: %w", err)
-	}
-	defer os.RemoveAll(mountPoint)
-
-	// Mount the rootfs image
-	mountCmd := exec.Command("mount", "-o", "loop", rootfsPath, mountPoint)
-	if output, err := mountCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to mount rootfs: %w: %s", err, string(output))
-	}
-
-	// Ensure we unmount even if there's an error
-	defer func() {
-		umountCmd := exec.Command("umount", mountPoint)
-		umountCmd.Run()
-	}()
-
-	// Read existing fstab
-	fstabPath := filepath.Join(mountPoint, "etc", "fstab")
-	existingFstab, err := os.ReadFile(fstabPath)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to read fstab: %w", err)
-	}
-
-	// Remove any existing vmm mount entries (lines containing "# vmm-mount")
-	lines := strings.Split(string(existingFstab), "\n")
-	var cleanedLines []string
-	for _, line := range lines {
-		if !strings.Contains(line, "# vmm-mount") {
-			cleanedLines = append(cleanedLines, line)
-		}
-	}
-	// Remove trailing empty lines
-	for len(cleanedLines) > 0 && cleanedLines[len(cleanedLines)-1] == "" {
-		cleanedLines = cleanedLines[:len(cleanedLines)-1]
-	}
-
-	// Build new fstab content
-	var newFstab strings.Builder
-	newFstab.WriteString(strings.Join(cleanedLines, "\n"))
-	if len(cleanedLines) > 0 {
-		newFstab.WriteString("\n")
-	}
-
-	// Add mount entries
-	for _, mount := range mounts {
-		options := "defaults,nofail"
-		if mount.ReadOnly {
-			options = "defaults,nofail,ro"
-		}
-		// Add fstab entry with vmm-mount marker
-		newFstab.WriteString(fmt.Sprintf("%s %s ext4 %s 0 2 # vmm-mount\n",
-			mount.Device, mount.MountPath, options))
-
-		// Create mount directory
-		mountDir := filepath.Join(mountPoint, mount.MountPath)
-		if err := os.MkdirAll(mountDir, 0755); err != nil {
-			return fmt.Errorf("failed to create mount directory %s: %w", mount.MountPath, err)
-		}
-	}
-
-	// Write updated fstab
-	if err := os.WriteFile(fstabPath, []byte(newFstab.String()), 0644); err != nil {
-		return fmt.Errorf("failed to write fstab: %w", err)
-	}
-
-	return installMountService(mountPoint, len(mounts) > 0)
-}
-
-const mountServiceName = "vmm-mounts.service"
-
-// mountServiceUnit mounts the fstab entries once the guest is up. The rootfs
-// images don't ship udev, so systemd never sees /dev/vdX as plugged and skips
-// their fstab mounts at boot. "mount -a" leaves mounted filesystems alone, so
-// this is a no-op in images that do have udev.
-const mountServiceUnit = `# VMM generated: mounts host directories attached with --mount
-[Unit]
-Description=Mount vmm host directories
-After=local-fs.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/mount -a
-
-[Install]
-WantedBy=multi-user.target
-`
-
-// installMountService enables vmm-mounts.service in the mounted rootfs at
-// root, or removes it when the VM no longer has mounts.
-func installMountService(root string, enable bool) error {
-	return installUnit(root, mountServiceName, mountServiceUnit, enable)
-}
-
-// installUnit writes a systemd unit into the mounted rootfs at root and
-// enables it for multi-user.target, or removes it when enable is false.
-func installUnit(root, name, unit string, enable bool) error {
-	unitPath := filepath.Join(root, "etc", "systemd", "system", name)
-	wantsDir := filepath.Join(root, "etc", "systemd", "system", "multi-user.target.wants")
-	linkPath := filepath.Join(wantsDir, name)
-
-	os.Remove(linkPath)
-	if !enable {
-		if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to remove %s: %w", name, err)
-		}
-		return nil
-	}
-	if err := os.MkdirAll(wantsDir, 0755); err != nil {
-		return fmt.Errorf("failed to create %s: %w", wantsDir, err)
-	}
-	if err := os.WriteFile(unitPath, []byte(unit), 0644); err != nil {
-		return fmt.Errorf("failed to write %s: %w", name, err)
-	}
-	if err := os.Symlink("/etc/systemd/system/"+name, linkPath); err != nil {
-		return fmt.Errorf("failed to enable %s: %w", name, err)
-	}
-	return nil
-}
-
-const (
-	powerButtonServiceName = "vmm-powerbutton.service"
-	powerButtonScriptPath  = "/usr/local/sbin/vmm-powerbutton"
-)
-
-// powerButtonScript powers the guest off when its ACPI power button is
-// pressed, which is how Cloud Hypervisor asks a guest to shut down.
-// systemd-logind would do this, but it only watches buttons udev has tagged,
-// and the rootfs images have no udev. devtmpfs creates /dev/input/eventN
-// without it. Reads from an evdev device must fit a whole event, hence bs.
-const powerButtonScript = `#!/bin/sh
-# VMM generated: powers off when the ACPI power button is pressed
-for dev in /sys/class/input/event*; do
-	[ "$(cat "$dev/device/name" 2>/dev/null)" = "Power Button" ] || continue
-	# Block until the button sends an event, then shut down cleanly.
-	dd if="/dev/input/${dev##*/}" of=/dev/null bs=1024 count=1 status=none && exec systemctl poweroff
-done
-`
-
-const powerButtonServiceUnit = `# VMM generated: powers off when the ACPI power button is pressed
-[Unit]
-Description=Power off on the ACPI power button
-After=local-fs.target
-
-[Service]
-ExecStart=` + powerButtonScriptPath + `
-
-[Install]
-WantedBy=multi-user.target
-`
-
-// InjectPowerButtonService installs vmm-powerbutton.service into a rootfs
-// image, so Cloud Hypervisor can shut the guest down cleanly. It needs a
-// guest kernel with the ACPI button and evdev drivers (the nested profile);
-// without them it exits at boot and stops fall back to signals.
-func InjectPowerButtonService(rootfsPath string) error {
-	mountPoint, err := os.MkdirTemp("", "vmm-rootfs-*")
-	if err != nil {
-		return fmt.Errorf("failed to create mount point: %w", err)
-	}
-	defer os.RemoveAll(mountPoint)
-
-	if output, err := exec.Command("mount", "-o", "loop", rootfsPath, mountPoint).CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to mount rootfs: %w: %s", err, string(output))
-	}
-	defer func() { _ = exec.Command("umount", mountPoint).Run() }()
-
-	return installPowerButtonService(mountPoint)
-}
-
-// installPowerButtonService writes the power button script and unit into
-// the mounted rootfs at root.
-func installPowerButtonService(root string) error {
-	script := filepath.Join(root, powerButtonScriptPath)
-	if err := os.MkdirAll(filepath.Dir(script), 0755); err != nil {
-		return fmt.Errorf("failed to create %s: %w", filepath.Dir(script), err)
-	}
-	if err := os.WriteFile(script, []byte(powerButtonScript), 0755); err != nil {
-		return fmt.Errorf("failed to write %s: %w", powerButtonScriptPath, err)
-	}
-	return installUnit(root, powerButtonServiceName, powerButtonServiceUnit, true)
-}
-
-// InjectSSHKey injects an SSH public key into a rootfs image
-// This mounts the ext4 image and writes the key to /root/.ssh/authorized_keys
-func InjectSSHKey(rootfsPath, sshPublicKey string) error {
-	if sshPublicKey == "" {
-		return nil
-	}
-
-	// Ensure the key ends with a newline
-	sshPublicKey = strings.TrimSpace(sshPublicKey) + "\n"
-
-	// Create a temporary mount point
-	mountPoint, err := os.MkdirTemp("", "vmm-rootfs-*")
-	if err != nil {
-		return fmt.Errorf("failed to create mount point: %w", err)
-	}
-	defer os.RemoveAll(mountPoint)
-
-	// Mount the rootfs image
-	mountCmd := exec.Command("mount", "-o", "loop", rootfsPath, mountPoint)
-	if output, err := mountCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to mount rootfs: %w: %s", err, string(output))
-	}
-
-	// Ensure we unmount even if there's an error
-	defer func() {
-		umountCmd := exec.Command("umount", mountPoint)
-		umountCmd.Run() // Best effort unmount
-	}()
-
-	// Create /root/.ssh directory if it doesn't exist
-	sshDir := filepath.Join(mountPoint, "root", ".ssh")
-	if err := os.MkdirAll(sshDir, 0700); err != nil {
-		return fmt.Errorf("failed to create .ssh directory: %w", err)
-	}
-
-	// Merge with any keys already present in the rootfs image
-	authKeysPath := filepath.Join(sshDir, "authorized_keys")
-	existing, _ := os.ReadFile(authKeysPath)
-	merged := strings.TrimSpace(string(existing))
-	if merged != "" {
-		merged += "\n"
-	}
-	merged += sshPublicKey
-	if err := os.WriteFile(authKeysPath, []byte(merged), 0600); err != nil {
-		return fmt.Errorf("failed to write authorized_keys: %w", err)
-	}
-
-	// Ensure correct ownership (root:root = 0:0)
-	if err := os.Chown(sshDir, 0, 0); err != nil {
-		return fmt.Errorf("failed to set .ssh ownership: %w", err)
-	}
-	if err := os.Chown(authKeysPath, 0, 0); err != nil {
-		return fmt.Errorf("failed to set authorized_keys ownership: %w", err)
-	}
-
-	return nil
 }
 
 // KernelInfo contains information about a kernel

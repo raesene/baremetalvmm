@@ -122,7 +122,7 @@ func TestInstallMountService(t *testing.T) {
 
 	// Enabling twice must not fail on the existing symlink.
 	for range 2 {
-		if err := installMountService(root, true); err != nil {
+		if err := installMountService(openRoot(t, root), true); err != nil {
 			t.Fatalf("enable: %v", err)
 		}
 	}
@@ -133,7 +133,7 @@ func TestInstallMountService(t *testing.T) {
 		t.Errorf("unit not written: %v", err)
 	}
 
-	if err := installMountService(root, false); err != nil {
+	if err := installMountService(openRoot(t, root), false); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
 	for _, p := range []string{unit, link} {
@@ -141,7 +141,7 @@ func TestInstallMountService(t *testing.T) {
 			t.Errorf("%s still present after disable", p)
 		}
 	}
-	if err := installMountService(root, false); err != nil {
+	if err := installMountService(openRoot(t, root), false); err != nil {
 		t.Errorf("disable with nothing installed: %v", err)
 	}
 }
@@ -151,7 +151,7 @@ func TestInstallPowerButtonService(t *testing.T) {
 
 	// Every start reinstalls it, so a second install must not fail.
 	for range 2 {
-		if err := installPowerButtonService(root); err != nil {
+		if err := installPowerButtonService(openRoot(t, root)); err != nil {
 			t.Fatalf("install: %v", err)
 		}
 	}
@@ -180,8 +180,8 @@ func TestRemoveContainerMarkers(t *testing.T) {
 		}
 	}
 
-	removeContainerMarkers(dir)
-	removeContainerMarkers(dir) // missing markers are not an error
+	removeContainerMarkers(openRoot(t, dir))
+	removeContainerMarkers(openRoot(t, dir)) // missing markers are not an error
 
 	for _, f := range []string{".dockerenv", "run/.containerenv"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); !os.IsNotExist(err) {
@@ -209,7 +209,7 @@ func TestPrepareRootfsDir(t *testing.T) {
 		root := t.TempDir()
 		write(t, root, "usr/sbin/apparmor_parser")
 		write(t, root, ".dockerenv")
-		if got := prepareRootfsDir(root); !got.AppArmor {
+		if got := prepareRootfsDir(openRoot(t, root)); !got.AppArmor {
 			t.Error("AppArmor = false, want true")
 		}
 		if _, err := os.Stat(filepath.Join(root, ".dockerenv")); !os.IsNotExist(err) {
@@ -218,7 +218,7 @@ func TestPrepareRootfsDir(t *testing.T) {
 	})
 
 	t.Run("no apparmor userspace", func(t *testing.T) {
-		if got := prepareRootfsDir(t.TempDir()); got.AppArmor {
+		if got := prepareRootfsDir(openRoot(t, t.TempDir())); got.AppArmor {
 			t.Error("AppArmor = true, want false")
 		}
 	})
@@ -231,7 +231,7 @@ func TestPrepareRootfsDir(t *testing.T) {
 		if err := os.Symlink(host, filepath.Join(root, "sbin")); err != nil {
 			t.Fatal(err)
 		}
-		if got := prepareRootfsDir(root); got.AppArmor {
+		if got := prepareRootfsDir(openRoot(t, root)); got.AppArmor {
 			t.Error("AppArmor = true through a symlink, want false")
 		}
 	})

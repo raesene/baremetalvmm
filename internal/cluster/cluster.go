@@ -138,6 +138,18 @@ func (c *Cluster) ConfigureNodeVM(v *vm.VM) {
 	}
 }
 
+// CheckVMNames returns an error if any VM the cluster would create already
+// exists. Check before saving a new cluster: creating the VMs would overwrite
+// the existing one's record, and deleting the cluster would delete it.
+func (c *Cluster) CheckVMNames(vmsDir string) error {
+	for _, name := range c.AllVMs() {
+		if vm.Exists(vmsDir, name) {
+			return fmt.Errorf("cluster '%s' needs a VM named '%s', which already exists", c.Name, name)
+		}
+	}
+	return nil
+}
+
 func (c *Cluster) SetError(msg string) {
 	c.State = StateError
 	c.StatusMessage = msg

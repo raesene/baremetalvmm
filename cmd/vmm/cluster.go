@@ -264,6 +264,13 @@ func clusterCreateCmd() *cobra.Command {
 				fmt.Println("Nodes will run nested under cloud-hypervisor")
 			}
 
+			if adminWorkstation {
+				cl.AdminVM = name + "-admin"
+			}
+			if err := cl.CheckVMNames(paths.VMs); err != nil {
+				return err
+			}
+
 			// Set up admin workstation if requested, with its own key for SSH to the nodes
 			var adminPubKey string
 			if adminWorkstation {
@@ -271,7 +278,6 @@ func clusterCreateCmd() *cobra.Command {
 				if secImage == "" {
 					return fmt.Errorf("--admin-workstation requires a security-* rootfs image (none found, run 'vmm image pull' first)")
 				}
-				cl.AdminVM = fmt.Sprintf("%s-admin", name)
 				key, err := sshkey.GenerateClusterKeyPair(paths.SSH, name)
 				if err != nil {
 					return fmt.Errorf("failed to create cluster admin SSH key: %w", err)
@@ -299,9 +305,6 @@ func clusterCreateCmd() *cobra.Command {
 			// Create all VMs (cluster nodes + admin if enabled)
 			allVMs := cl.AllVMs()
 			for _, vmName := range allVMs {
-				if vm.Exists(paths.VMs, vmName) {
-					return fmt.Errorf("VM '%s' already exists", vmName)
-				}
 				newVM := vm.NewVM(vmName)
 				if vmName == cl.AdminVM {
 					secImage := imgMgr.FindSecurityRootfs()

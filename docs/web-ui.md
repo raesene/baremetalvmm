@@ -133,7 +133,7 @@ When creating VMs or clusters via the API, VMM uses its auto-generated Ed25519 k
 
 - **Default bind address** is `127.0.0.1:8080` (localhost only). You must explicitly pass `--listen 0.0.0.0:8080` to allow remote access.
 - **Password requirements** - Minimum 8 characters, rejects known defaults (`changeme`, `password`, etc.). The server refuses to start with a weak password.
-- **Login rate limiting** - 5 attempts per minute per IP address.
+- **Login rate limiting** - 5 attempts per minute per connecting IP address. Forwarded-for headers are ignored because clients can forge them, so behind a reverse proxy all logins share one limit.
 - **Session cookies** are `HttpOnly` and `SameSite=Strict`.
 - **CSRF protection** - Separate CSRF token per session (not the session token itself). Bearer API auth is validated before CSRF is skipped.
 - **Security headers** - CSP (`script-src 'self'` + CDN only), X-Frame-Options DENY, X-Content-Type-Options nosniff.

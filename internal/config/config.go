@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -110,6 +112,31 @@ func ValidateDataDir(path string) error {
 	}
 	if !filepath.IsAbs(path) {
 		return fmt.Errorf("data directory must be an absolute path: %q", path)
+	}
+	return nil
+}
+
+// bridgeNameRe allows what the kernel accepts for an interface name (up to 15
+// characters) without anything that could be read as an option or a path.
+var bridgeNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$`)
+
+// Validate checks the settings VMs can't run without. It is for config about
+// to be saved; Load doesn't call it, so an odd config file already in use
+// keeps working.
+func (c *Config) Validate() error {
+	if err := ValidateDataDir(c.DataDir); err != nil {
+		return err
+	}
+	if !bridgeNameRe.MatchString(c.BridgeName) {
+		return fmt.Errorf("invalid bridge name %q: must be 1-15 letters, digits, dots, hyphens or underscores", c.BridgeName)
+	}
+	ip, subnet, err := net.ParseCIDR(c.Subnet)
+	if err != nil || ip.To4() == nil {
+		return fmt.Errorf("invalid subnet %q: must be an IPv4 range such as %s", c.Subnet, DefaultSubnet)
+	}
+	gw := net.ParseIP(c.Gateway)
+	if gw == nil || !subnet.Contains(gw) {
+		return fmt.Errorf("invalid gateway %q: must be an address in %s", c.Gateway, c.Subnet)
 	}
 	return nil
 }

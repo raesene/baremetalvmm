@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -150,9 +151,10 @@ func NewVM(name string) *VM {
 
 // GenerateMacAddress generates a MAC address based on the VM ID
 func (v *VM) GenerateMacAddress() string {
-	// Use AA:FC prefix (Firecracker convention) + parts of UUID
-	return fmt.Sprintf("AA:FC:00:%02X:%02X:%02X",
-		v.ID[0], v.ID[1], v.ID[2])
+	// AA:FC:00 prefix (Firecracker convention) + the first 24 bits of the ID,
+	// the same part that makes its TAP name unique
+	id := strings.ToUpper(v.ID)
+	return fmt.Sprintf("AA:FC:00:%s:%s:%s", id[0:2], id[2:4], id[4:6])
 }
 
 // Save persists the VM configuration to disk

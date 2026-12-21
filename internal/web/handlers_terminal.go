@@ -57,10 +57,6 @@ func (s *Server) handleTerminalPage(w http.ResponseWriter, r *http.Request) {
 		"VM": v,
 	}
 
-	if cookie, err := r.Cookie("vmm_session"); err == nil {
-		data["CSRFToken"] = cookie.Value
-	}
-
 	s.renderTemplate(w, "vm_terminal.html", data)
 }
 

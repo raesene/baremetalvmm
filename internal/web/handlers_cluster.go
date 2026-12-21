@@ -246,6 +246,25 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 		cl.Nested = true
 	}
 
+	if kernelName != "" {
+		if err := checkKernel(imgMgr, kernelName); err != nil {
+			s.renderPage(w, r, "cluster_create.html", "clusters", map[string]interface{}{
+				"Flash": err.Error(), "FlashType": "error",
+			})
+			return
+		}
+	}
+
+	if adminWorkstation {
+		cl.AdminVM = name + "-admin"
+	}
+	if err := cl.CheckVMNames(paths.VMs); err != nil {
+		s.renderPage(w, r, "cluster_create.html", "clusters", map[string]interface{}{
+			"Flash": err.Error(), "FlashType": "error",
+		})
+		return
+	}
+
 	var adminPubKey string
 	if adminWorkstation {
 		secImage := imgMgr.FindSecurityRootfs()
@@ -256,7 +275,6 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		cl.AdminVM = fmt.Sprintf("%s-admin", name)
 		key, err := sshkey.GenerateClusterKeyPair(paths.SSH, name)
 		if err != nil {
 			s.renderPage(w, r, "cluster_create.html", "clusters", map[string]interface{}{
@@ -719,6 +737,21 @@ func (s *Server) handleAPIClusterCreate(w http.ResponseWriter, r *http.Request) 
 		cl.Nested = true
 	}
 
+	if req.Kernel != "" {
+		if err := checkKernel(imgMgr, req.Kernel); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	if req.AdminWorkstation {
+		cl.AdminVM = req.Name + "-admin"
+	}
+	if err := cl.CheckVMNames(paths.VMs); err != nil {
+		jsonError(w, err.Error(), http.StatusConflict)
+		return
+	}
+
 	var adminPubKey string
 	if req.AdminWorkstation {
 		secImage := imgMgr.FindSecurityRootfs()
@@ -726,7 +759,6 @@ func (s *Server) handleAPIClusterCreate(w http.ResponseWriter, r *http.Request) 
 			jsonError(w, "Admin workstation requires a security-* rootfs image (none found)", http.StatusBadRequest)
 			return
 		}
-		cl.AdminVM = fmt.Sprintf("%s-admin", req.Name)
 		key, err := sshkey.GenerateClusterKeyPair(paths.SSH, req.Name)
 		if err != nil {
 			jsonError(w, "Failed to create cluster admin SSH key: "+err.Error(), http.StatusInternalServerError)
@@ -780,8 +812,7 @@ func (s *Server) handleAPIClusterCreate(w http.ResponseWriter, r *http.Request) 
 	status := cl.Status(paths.VMs)
 	go s.provisionClusterInBackground(req.Name, source)
 
-	w.WriteHeader(http.StatusCreated)
-	jsonResponse(w, status)
+	jsonCreated(w, status)
 }
 
 func (s *Server) handleAPIClusterDelete(w http.ResponseWriter, r *http.Request) {

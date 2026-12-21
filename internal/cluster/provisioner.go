@@ -469,6 +469,10 @@ func ProvisionCluster(cl *Cluster, sshKeys []string, nodes []NodeInfo) error {
 	if len(nodes) == 0 {
 		return fmt.Errorf("no nodes to provision")
 	}
+	// The kubeconfig is merged last; find out now if that can't work.
+	if _, err := loadKubeconfig(defaultKubeconfigPath()); err != nil {
+		return err
+	}
 
 	if cl.Distro == DistroOpenShift {
 		return provisionMicroShift(cl, sshKeys, nodes[0])

@@ -218,3 +218,26 @@ func TestMigrateSystemConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestValidate(t *testing.T) {
+	if err := DefaultConfig().Validate(); err != nil {
+		t.Fatalf("default config: %v", err)
+	}
+	for name, change := range map[string]func(*Config){
+		"empty data dir":         func(c *Config) { c.DataDir = "" },
+		"relative data dir":      func(c *Config) { c.DataDir = "vmm" },
+		"empty bridge":           func(c *Config) { c.BridgeName = "" },
+		"long bridge":            func(c *Config) { c.BridgeName = "a-very-long-bridge" },
+		"option as bridge":       func(c *Config) { c.BridgeName = "-br0" },
+		"bad subnet":             func(c *Config) { c.Subnet = "nonsense" },
+		"IPv6 subnet":            func(c *Config) { c.Subnet = "fd00::/64" },
+		"bad gateway":            func(c *Config) { c.Gateway = "" },
+		"gateway outside subnet": func(c *Config) { c.Gateway = "10.0.0.1" },
+	} {
+		c := DefaultConfig()
+		change(c)
+		if c.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

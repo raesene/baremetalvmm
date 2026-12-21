@@ -11,6 +11,7 @@ import (
 
 	"github.com/raesene/baremetalvmm/internal/config"
 	"github.com/raesene/baremetalvmm/internal/image"
+	"github.com/raesene/baremetalvmm/internal/validate"
 )
 
 func (s *Server) getVMMVersion() VersionInfo {
@@ -54,8 +55,8 @@ func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 
 	if v := strings.TrimSpace(r.FormValue("default_cpus")); v != "" && v != "0" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			s.renderConfigFlash(w, r, "Invalid default vCPUs value", "error")
+		if err != nil || validate.CPUs(n) != nil {
+			s.renderConfigFlash(w, r, "Invalid default vCPUs value (1-32)", "error")
 			return
 		}
 		defaults.CPUs = n
@@ -63,8 +64,8 @@ func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 
 	if v := strings.TrimSpace(r.FormValue("default_memory")); v != "" && v != "0" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 128 {
-			s.renderConfigFlash(w, r, "Invalid default memory value (minimum 128 MB)", "error")
+		if err != nil || validate.MemoryMB(n) != nil {
+			s.renderConfigFlash(w, r, "Invalid default memory value (128-65536 MB)", "error")
 			return
 		}
 		defaults.MemoryMB = n
@@ -72,8 +73,8 @@ func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 
 	if v := strings.TrimSpace(r.FormValue("default_disk")); v != "" && v != "0" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 256 {
-			s.renderConfigFlash(w, r, "Invalid default disk value (minimum 256 MB)", "error")
+		if err != nil || validate.DiskSizeMB(n) != nil {
+			s.renderConfigFlash(w, r, "Invalid default disk value (256-1048576 MB)", "error")
 			return
 		}
 		defaults.DiskSizeMB = n
@@ -86,31 +87,43 @@ func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 	if dns := strings.TrimSpace(r.FormValue("default_dns")); dns != "" {
 		for _, d := range strings.Split(dns, ",") {
 			if trimmed := strings.TrimSpace(d); trimmed != "" {
+				if err := validate.DNSServer(trimmed); err != nil {
+					s.renderConfigFlash(w, r, err.Error(), "error")
+					return
+				}
 				defaults.DNSServers = append(defaults.DNSServers, trimmed)
 			}
 		}
 	}
 
-	s.cfg.DataDir = strings.TrimSpace(r.FormValue("data_dir"))
-	s.cfg.BridgeName = strings.TrimSpace(r.FormValue("bridge_name"))
-	s.cfg.Subnet = strings.TrimSpace(r.FormValue("subnet"))
-	s.cfg.Gateway = strings.TrimSpace(r.FormValue("gateway"))
-	s.cfg.HostInterface = strings.TrimSpace(r.FormValue("host_interface"))
-	s.cfg.KernelPath = strings.TrimSpace(r.FormValue("kernel_path"))
-	s.cfg.RootfsPath = strings.TrimSpace(r.FormValue("rootfs_path"))
+	// Change a copy, so a rejected or unsaved config never takes effect.
+	next := *s.cfg
+	next.DataDir = strings.TrimSpace(r.FormValue("data_dir"))
+	next.BridgeName = strings.TrimSpace(r.FormValue("bridge_name"))
+	next.Subnet = strings.TrimSpace(r.FormValue("subnet"))
+	next.Gateway = strings.TrimSpace(r.FormValue("gateway"))
+	next.HostInterface = strings.TrimSpace(r.FormValue("host_interface"))
+	next.KernelPath = strings.TrimSpace(r.FormValue("kernel_path"))
+	next.RootfsPath = strings.TrimSpace(r.FormValue("rootfs_path"))
 
 	hasDefaults := defaults.CPUs != 0 || defaults.MemoryMB != 0 || defaults.DiskSizeMB != 0 ||
 		defaults.Image != "" || defaults.Kernel != "" || defaults.SSHKeyPath != "" || len(defaults.DNSServers) > 0
 	if hasDefaults {
-		s.cfg.VMDefaults = defaults
+		next.VMDefaults = defaults
 	} else {
-		s.cfg.VMDefaults = nil
+		next.VMDefaults = nil
 	}
 
-	if err := s.cfg.Save(s.configPath); err != nil {
+	if err := next.Validate(); err != nil {
+		s.renderConfigFlash(w, r, "Configuration not saved: "+err.Error(), "error")
+		return
+	}
+	if err := next.Save(s.configPath); err != nil {
 		s.renderConfigFlash(w, r, "Failed to save config: "+err.Error(), "error")
 		return
 	}
+
+	*s.cfg = next
 
 	s.renderConfigFlash(w, r, "Configuration saved", "success")
 }

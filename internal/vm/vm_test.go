@@ -170,3 +170,11 @@ func TestIPBootArg(t *testing.T) {
 		t.Errorf("IPBootArg without an IP = %q, want empty", got)
 	}
 }
+
+// Every hex digit of the MAC's last three bytes must come from the ID: using
+// fewer gave a host with 50 VMs a 1 in 4 chance of two sharing an address.
+func TestGenerateMacAddress_UsesWholeID(t *testing.T) {
+	if got := (&VM{ID: "a1b2c3d4"}).GenerateMacAddress(); got != "AA:FC:00:A1:B2:C3" {
+		t.Errorf("MAC = %q, want AA:FC:00:A1:B2:C3", got)
+	}
+}

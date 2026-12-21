@@ -188,19 +188,21 @@ func (s *Server) handleVMCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
-	if imageName != "" && !imgMgr.ImageExists(imageName) {
-		s.renderPage(w, r, "vm_create.html", "vms", map[string]interface{}{
-			"Flash":     fmt.Sprintf("Image '%s' not found", imageName),
-			"FlashType": "error",
-		})
-		return
+	if imageName != "" {
+		if err := checkImage(imgMgr, imageName); err != nil {
+			s.renderPage(w, r, "vm_create.html", "vms", map[string]interface{}{
+				"Flash": err.Error(), "FlashType": "error",
+			})
+			return
+		}
 	}
-	if kernelName != "" && !imgMgr.KernelExists(kernelName) {
-		s.renderPage(w, r, "vm_create.html", "vms", map[string]interface{}{
-			"Flash":     fmt.Sprintf("Kernel '%s' not found", kernelName),
-			"FlashType": "error",
-		})
-		return
+	if kernelName != "" {
+		if err := checkKernel(imgMgr, kernelName); err != nil {
+			s.renderPage(w, r, "vm_create.html", "vms", map[string]interface{}{
+				"Flash": err.Error(), "FlashType": "error",
+			})
+			return
+		}
 	}
 
 	nested := r.FormValue("nested") != ""
@@ -623,6 +625,18 @@ func (s *Server) handleAPIVMCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
+	if req.Image != "" {
+		if err := checkImage(imgMgr, req.Image); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	if req.Kernel != "" {
+		if err := checkKernel(imgMgr, req.Kernel); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	backend, kernelName, err := lifecycle.ChooseBackend(imgMgr, req.Backend, req.Nested, req.Kernel)
 	if err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
@@ -651,8 +665,7 @@ func (s *Server) handleAPIVMCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordVMCreated(newVM, requestSource(r))
 
-	w.WriteHeader(http.StatusCreated)
-	jsonResponse(w, newVM)
+	jsonCreated(w, newVM)
 }
 
 func (s *Server) handleAPIVMStart(w http.ResponseWriter, r *http.Request) {
@@ -729,6 +742,28 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 
 // helpers
 
+// checkImage reports whether a requested rootfs image can be used.
+func checkImage(imgMgr *image.Manager, name string) error {
+	if err := validate.ImageName(name); err != nil {
+		return err
+	}
+	if !imgMgr.ImageExists(name) {
+		return fmt.Errorf("image '%s' not found", name)
+	}
+	return nil
+}
+
+// checkKernel reports whether a requested kernel can be used.
+func checkKernel(imgMgr *image.Manager, name string) error {
+	if err := validate.KernelName(name); err != nil {
+		return err
+	}
+	if !imgMgr.KernelExists(name) {
+		return fmt.Errorf("kernel '%s' not found", name)
+	}
+	return nil
+}
+
 func expandHomePath(path string) string {
 	if len(path) > 0 && path[0] == '~' {
 		home, _ := os.UserHomeDir()
@@ -773,6 +808,13 @@ func jsonError(w http.ResponseWriter, msg string, code int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// jsonCreated answers 201 with data. Headers must be set before WriteHeader.
+func jsonCreated(w http.ResponseWriter, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	jsonResponse(w, data)
 }
 
 func jsonResponse(w http.ResponseWriter, data interface{}) {

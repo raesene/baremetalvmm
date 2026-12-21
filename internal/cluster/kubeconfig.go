@@ -18,6 +18,8 @@ type kubeconfigFile struct {
 	Contexts       []kubeconfigNamedContext `yaml:"contexts"`
 	Users          []kubeconfigNamedUser    `yaml:"users"`
 	CurrentContext string                   `yaml:"current-context"`
+	// Extra keeps any other top-level fields when the file is rewritten.
+	Extra map[string]interface{} `yaml:",inline"`
 }
 
 type kubeconfigNamedCluster struct {
@@ -77,6 +79,24 @@ func RewriteServerURL(kubeconfigYAML, ip string) (string, error) {
 	return string(out), nil
 }
 
+// loadKubeconfig reads the kubeconfig at path, or returns an empty one if the
+// file doesn't exist. Any other problem is an error: the file is about to be
+// rewritten, which would destroy contents that couldn't be read.
+func loadKubeconfig(path string) (*kubeconfigFile, error) {
+	kc := &kubeconfigFile{APIVersion: "v1", Kind: "Config"}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return kc, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read existing kubeconfig: %w", err)
+	}
+	if err := yaml.Unmarshal(data, kc); err != nil {
+		return nil, fmt.Errorf("existing kubeconfig %s is not valid, so the cluster can't be added to it; fix or move it first: %w", path, err)
+	}
+	return kc, nil
+}
+
 func MergeKubeconfig(clusterName, kubeconfigYAML string) error {
 	contextName := "vmm-" + clusterName
 
@@ -101,12 +121,9 @@ func MergeKubeconfig(clusterName, kubeconfigYAML string) error {
 
 	// Load existing kubeconfig
 	kubeconfigPath := defaultKubeconfigPath()
-	existing := &kubeconfigFile{
-		APIVersion: "v1",
-		Kind:       "Config",
-	}
-	if data, err := os.ReadFile(kubeconfigPath); err == nil {
-		yaml.Unmarshal(data, existing)
+	existing, err := loadKubeconfig(kubeconfigPath)
+	if err != nil {
+		return err
 	}
 
 	// Merge: replace existing entries with same name, or append
