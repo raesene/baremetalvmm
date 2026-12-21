@@ -64,6 +64,7 @@ type Paths struct {
 	Clusters  string
 	SSH       string
 	Snapshots string
+	Locks     string
 }
 
 // detectDefaultInterface finds the network interface used for the default route
@@ -156,6 +157,7 @@ func (c *Config) GetPaths() *Paths {
 		Clusters:  filepath.Join(c.DataDir, "clusters"),
 		SSH:       filepath.Join(c.DataDir, "ssh"),
 		Snapshots: filepath.Join(c.DataDir, "snapshots"),
+		Locks:     filepath.Join(c.DataDir, "locks"),
 	}
 }
 
@@ -174,6 +176,7 @@ func (c *Config) EnsureDirectories() error {
 		paths.Clusters,
 		paths.SSH,
 		paths.Snapshots,
+		paths.Locks,
 	}
 
 	for _, dir := range dirs {

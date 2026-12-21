@@ -7,12 +7,14 @@ package lifecycle
 import (
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/raesene/baremetalvmm/internal/config"
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/image"
 	"github.com/raesene/baremetalvmm/internal/mount"
+	"github.com/raesene/baremetalvmm/internal/network"
 	"github.com/raesene/baremetalvmm/internal/portforward"
 	"github.com/raesene/baremetalvmm/internal/sshkey"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -26,6 +28,9 @@ type Options struct {
 	// Warn instead. Autostart uses it so one bad mount doesn't leave a VM down
 	// after a reboot.
 	BestEffort bool
+	// Force lets Delete, DeleteCluster and RestoreSnapshot stop what is running.
+	// Without it they refuse, with ErrVMRunning.
+	Force bool
 	// Progress reports each step as it begins. Nil means quiet.
 	Progress func(msg string)
 	// Warn reports problems that don't fail the start. Nil discards them.
@@ -44,6 +49,24 @@ func (o Options) warn(format string, args ...any) {
 	}
 }
 
+// synchronized returns options whose callbacks can be called from several
+// goroutines.
+func (o Options) synchronized() Options {
+	var mu sync.Mutex
+	locked := func(f func(string)) func(string) {
+		if f == nil {
+			return nil
+		}
+		return func(msg string) {
+			mu.Lock()
+			defer mu.Unlock()
+			f(msg)
+		}
+	}
+	o.Progress, o.Warn = locked(o.Progress), locked(o.Warn)
+	return o
+}
+
 // soft returns err, unless the start is best-effort, in which case it is
 // reported and swallowed.
 func (o Options) soft(err error) error {
@@ -55,8 +78,8 @@ func (o Options) soft(err error) error {
 }
 
 // Start boots a stopped VM: it prepares the rootfs and mounts, sets up the
-// TAP device and IP, launches the VM and installs its port forwards. The
-// caller must have checked the VM isn't already running.
+// TAP device and IP, launches the VM and installs its port forwards. A VM
+// that is already running is ErrVMRunning.
 //
 // On failure everything Start set up is torn down again and the VM is saved
 // in the error state. An IP the VM already had is kept, so a VM that fails
@@ -64,15 +87,24 @@ func (o Options) soft(err error) error {
 // rely on.
 func Start(cfg *config.Config, v *vm.VM, opts Options) error {
 	paths := cfg.GetPaths()
+	imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
+	// Before locking the VM, as it can be a long download
+	if err := imgMgr.EnsureDefaultImages(); err != nil {
+		return fmt.Errorf("failed to ensure images: %w", err)
+	}
+
+	unlock, err := lockVM(cfg, v, "starting", opts)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if v.State == vm.StateRunning {
+		return kindError{fmt.Errorf("VM '%s' is already running", v.Name), ErrVMRunning}
+	}
 
 	hv := hypervisor.For(v)
 	if err := hypervisor.Supported(v); err != nil {
 		return err
-	}
-
-	imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
-	if err := imgMgr.EnsureDefaultImages(); err != nil {
-		return fmt.Errorf("failed to ensure images: %w", err)
 	}
 
 	vmRootfs, err := imgMgr.CreateVMRootfs(v.Name, paths.VMs, v.DiskSizeMB, v.Image)
@@ -83,7 +115,7 @@ func Start(cfg *config.Config, v *vm.VM, opts Options) error {
 	v.KernelPath = imgMgr.GetKernelPath(v.Kernel)
 
 	opts.progress("Injecting SSH public key...")
-	if err := opts.soft(injectSSHKeys(paths.SSH, v)); err != nil {
+	if err := opts.soft(injectSSHKeys(cfg, v, opts)); err != nil {
 		return err
 	}
 
@@ -166,11 +198,9 @@ func Start(cfg *config.Config, v *vm.VM, opts Options) error {
 	// Reuse the VM's IP if it already has one, otherwise allocate.
 	allocatedIP := false
 	if v.IPAddress == "" {
-		ip, err := netMgr.AllocateIP(usedVMIPs(paths.VMs))
-		if err != nil {
+		if err := allocateIP(cfg, netMgr, v, opts); err != nil {
 			return fmt.Errorf("failed to allocate IP: %w", err)
 		}
-		v.IPAddress = ip
 		allocatedIP = true
 	}
 	cleanupFuncs = append(cleanupFuncs, func() {
@@ -246,8 +276,9 @@ func Start(cfg *config.Config, v *vm.VM, opts Options) error {
 
 // injectSSHKeys writes the vmm managed key, plus the VM's own key if it has
 // one, into the guest's authorized_keys.
-func injectSSHKeys(sshDir string, v *vm.VM) error {
-	if err := sshkey.EnsureKeyPair(sshDir); err != nil {
+func injectSSHKeys(cfg *config.Config, v *vm.VM, opts Options) error {
+	sshDir := cfg.GetPaths().SSH
+	if err := ensureManagedKey(cfg, opts); err != nil {
 		return fmt.Errorf("failed to ensure vmm SSH key: %w", err)
 	}
 	authorizedKeys, err := sshkey.BuildAuthorizedKeys(sshDir, v.SSHPublicKey)
@@ -260,14 +291,34 @@ func injectSSHKeys(sshDir string, v *vm.VM) error {
 	return nil
 }
 
-// usedVMIPs returns the IPs held by every VM, running or not.
-func usedVMIPs(vmsDir string) []string {
-	vms, _ := vm.List(vmsDir)
-	var ips []string
-	for _, v := range vms {
-		if v.IPAddress != "" {
-			ips = append(ips, v.IPAddress)
+// allocateIP gives v a free address and saves it, so that no other VM can be
+// given the same one.
+func allocateIP(cfg *config.Config, netMgr *network.Manager, v *vm.VM, opts Options) error {
+	unlock, err := lockRecords(cfg, "allocating an IP address", opts)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	vmsDir := cfg.GetPaths().VMs
+	vms, err := vm.List(vmsDir)
+	if err != nil {
+		return fmt.Errorf("failed to list VMs: %w", err)
+	}
+	var used []string // by every VM, running or not
+	for _, other := range vms {
+		if other.IPAddress != "" {
+			used = append(used, other.IPAddress)
 		}
 	}
-	return ips
+	ip, err := netMgr.AllocateIP(used)
+	if err != nil {
+		return err
+	}
+	v.IPAddress = ip
+	if err := v.Save(vmsDir); err != nil {
+		v.IPAddress = ""
+		return fmt.Errorf("failed to save VM: %w", err)
+	}
+	return nil
 }

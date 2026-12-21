@@ -1,9 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -31,13 +31,13 @@ func deleteCmd() *cobra.Command {
 				return fmt.Errorf("VM '%s' not found", name)
 			}
 
-			// Update state based on actual running status
-			hypervisor.UpdateVMState(existingVM)
-
-			if existingVM.State == vm.StateRunning && !force {
-				return fmt.Errorf("VM '%s' is running. Use --force to delete anyway", name)
+			opts := cliOptions("")
+			opts.Force = force
+			err = lifecycle.Delete(cfg, existingVM, opts)
+			if errors.Is(err, lifecycle.ErrVMRunning) {
+				return fmt.Errorf("%w. Use --force to delete anyway", err)
 			}
-			if err := lifecycle.Delete(cfg, existingVM, cliOptions("")); err != nil {
+			if err != nil {
 				return err
 			}
 

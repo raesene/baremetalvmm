@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
@@ -42,6 +43,9 @@ func autostartCmd() *cobra.Command {
 					BestEffort: true,
 					Warn:       func(msg string) { fmt.Printf("  Warning: %s\n", msg) },
 				})
+				if errors.Is(err, lifecycle.ErrVMRunning) {
+					continue // started by someone else just now
+				}
 				if err != nil {
 					fmt.Printf("  Error: %v\n", err)
 					continue

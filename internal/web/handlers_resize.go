@@ -26,15 +26,13 @@ func (s *Server) resizeVM(r *http.Request, name string, want lifecycle.Resources
 	release := s.sseBroker.Hold(kindVM, name)
 	defer release()
 
-	changed, err := lifecycle.Resize(s.cfg, v, want)
-	switch {
-	case errors.Is(err, lifecycle.ErrInvalidResources):
-		return v, http.StatusBadRequest, err
-	case errors.Is(err, lifecycle.ErrVMRunning), errors.Is(err, lifecycle.ErrDiskShrink):
-		return v, http.StatusConflict, err
-	case err != nil:
-		s.sseBroker.Note(kindVM, name, "failed", requestSource(r), "resize: "+err.Error())
-		return v, http.StatusInternalServerError, err
+	changed, err := lifecycle.Resize(s.cfg, v, want, logOptions("vm "+name))
+	if err != nil {
+		code := errorCode(err)
+		if code == http.StatusInternalServerError {
+			s.sseBroker.Note(kindVM, name, "failed", requestSource(r), "resize: "+err.Error())
+		}
+		return v, code, err
 	}
 	if len(changed) > 0 {
 		s.sseBroker.Note(kindVM, name, "resized", requestSource(r), strings.Join(changed, ", "))

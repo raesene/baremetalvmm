@@ -12,13 +12,64 @@ import (
 	"github.com/raesene/baremetalvmm/internal/vm"
 )
 
-// RestoreSnapshot rolls a VM back to one of its snapshots, stopping it first
-// if it is running. With start it resumes from the snapshot's memory;
+// CreateSnapshot snapshots a running VM, which is paused meanwhile, and then
+// resumes it, or with stop, stops it.
+func CreateSnapshot(cfg *config.Config, v *vm.VM, snapName string, stopAfter bool, opts Options) (*snapshot.Metadata, error) {
+	unlock, err := lockVM(cfg, v, "taking a snapshot", opts)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	hv, err := hypervisor.SnapshotterFor(v)
+	if err != nil {
+		return nil, invalid(err)
+	}
+	if v.State != vm.StateRunning {
+		return nil, kindError{fmt.Errorf("VM '%s' is not running (state: %s)", v.Name, v.State), ErrNotRunning}
+	}
+	snapMgr := snapshot.NewManager(cfg.GetPaths().Snapshots)
+	if snapMgr.Exists(v.Name, snapName) {
+		return nil, kindError{fmt.Errorf("snapshot '%s' already exists for VM '%s'", snapName, v.Name), ErrExists}
+	}
+
+	opts.progress(fmt.Sprintf("Creating snapshot '%s' of VM '%s' (this pauses the VM briefly)...", snapName, v.Name))
+	meta, err := snapMgr.Create(context.Background(), hv, v, snapName, !stopAfter)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create snapshot: %w", err)
+	}
+	if stopAfter {
+		// Create left the VM paused
+		if err := stop(cfg, v, opts); err != nil {
+			return meta, fmt.Errorf("snapshot created, but %w", err)
+		}
+	}
+	return meta, nil
+}
+
+// DeleteSnapshot deletes one of a VM's snapshots.
+func DeleteSnapshot(cfg *config.Config, vmName, snapName string, opts Options) error {
+	unlock, err := lockVMName(cfg, vmName, "deleting a snapshot", opts)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return snapshot.NewManager(cfg.GetPaths().Snapshots).Delete(vmName, snapName)
+}
+
+// RestoreSnapshot rolls a VM back to one of its snapshots. With opts.Force a
+// running VM is stopped first. With start it resumes from the snapshot's memory;
 // otherwise only the disks are restored and the VM is left stopped.
 //
 // Whatever can be checked is checked before the VM is stopped. After that a
 // failure leaves the VM in the error state.
 func RestoreSnapshot(cfg *config.Config, v *vm.VM, snapName string, start bool, opts Options) error {
+	unlock, err := lockVM(cfg, v, "restoring a snapshot", opts)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	paths := cfg.GetPaths()
 	snapMgr := snapshot.NewManager(paths.Snapshots)
 	meta, err := snapMgr.Get(v.Name, snapName)
@@ -34,9 +85,11 @@ func RestoreSnapshot(cfg *config.Config, v *vm.VM, snapName string, start bool, 
 	}
 
 	// The VM must be stopped before its disks are overwritten.
-	hv.UpdateVMState(v)
 	if v.State == vm.StateRunning {
-		if err := Stop(cfg, v, opts); err != nil {
+		if !opts.Force {
+			return kindError{fmt.Errorf("VM '%s' is running", v.Name), ErrVMRunning}
+		}
+		if err := stop(cfg, v, opts); err != nil {
 			return err
 		}
 	}

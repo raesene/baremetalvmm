@@ -1,12 +1,11 @@
 package main
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"os"
 	"text/tabwriter"
 
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/snapshot"
 	"github.com/raesene/baremetalvmm/internal/validate"
@@ -56,32 +55,12 @@ func snapshotCreateCmd() *cobra.Command {
 				return fmt.Errorf("VM '%s' not found", vmName)
 			}
 
-			hv, err := hypervisor.SnapshotterFor(v)
+			meta, err := lifecycle.CreateSnapshot(cfg, v, snapName, stop, cliOptions(""))
+			if errors.Is(err, lifecycle.ErrNotRunning) {
+				return fmt.Errorf("%w; snapshots capture a live VM's memory. Use 'vmm image snapshot' for a rootfs-only image", err)
+			}
 			if err != nil {
 				return err
-			}
-			hv.UpdateVMState(v)
-			if v.State != vm.StateRunning {
-				return fmt.Errorf("VM '%s' is not running (state: %s); snapshots capture a live VM's memory. Use 'vmm image snapshot' for a rootfs-only image", vmName, v.State)
-			}
-
-			snapMgr := snapshot.NewManager(paths.Snapshots)
-			if snapMgr.Exists(vmName, snapName) {
-				return fmt.Errorf("snapshot '%s' already exists for VM '%s'", snapName, vmName)
-			}
-
-			fmt.Printf("Creating snapshot '%s' of VM '%s' (this pauses the VM briefly)...\n", snapName, vmName)
-			ctx := context.Background()
-			meta, err := snapMgr.Create(ctx, hv, v, snapName, !stop)
-			if err != nil {
-				return fmt.Errorf("failed to create snapshot: %w", err)
-			}
-
-			if stop {
-				// The VM was left paused by Create; fully stop it now.
-				if err := lifecycle.Stop(cfg, v, cliOptions("")); err != nil {
-					return fmt.Errorf("snapshot created, but %w", err)
-				}
 			}
 
 			fmt.Printf("Snapshot '%s' created (%.1f MB)\n", snapName, float64(meta.SizeBytes)/(1024*1024))
@@ -159,11 +138,13 @@ func snapshotRestoreCmd() *cobra.Command {
 				return fmt.Errorf("VM '%s' not found", vmName)
 			}
 
-			hypervisor.UpdateVMState(v)
-			if v.State == vm.StateRunning && !force {
-				return fmt.Errorf("VM '%s' is running; stop it first or use --force to stop and restore", vmName)
+			opts := cliOptions("")
+			opts.Force = force
+			err = lifecycle.RestoreSnapshot(cfg, v, snapName, !noStart, opts)
+			if errors.Is(err, lifecycle.ErrVMRunning) {
+				return fmt.Errorf("%w; stop it first or use --force to stop and restore", err)
 			}
-			if err := lifecycle.RestoreSnapshot(cfg, v, snapName, !noStart, cliOptions("")); err != nil {
+			if err != nil {
 				return err
 			}
 
@@ -242,10 +223,7 @@ func snapshotDeleteCmd() *cobra.Command {
 			if err := validate.SnapshotName(snapName); err != nil {
 				return err
 			}
-			paths := cfg.GetPaths()
-
-			snapMgr := snapshot.NewManager(paths.Snapshots)
-			if err := snapMgr.Delete(vmName, snapName); err != nil {
+			if err := lifecycle.DeleteSnapshot(cfg, vmName, snapName, cliOptions("")); err != nil {
 				return err
 			}
 			fmt.Printf("Deleted snapshot '%s' for VM '%s'\n", snapName, vmName)

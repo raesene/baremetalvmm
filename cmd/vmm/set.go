@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/network"
 	"github.com/raesene/baremetalvmm/internal/validate"
@@ -43,13 +42,6 @@ CPU, memory and disk changes take effect when the VM next starts.`,
 			if err := validate.VMName(name); err != nil {
 				return err
 			}
-			paths := cfg.GetPaths()
-
-			existingVM, err := vm.Load(paths.VMs, name)
-			if err != nil {
-				return fmt.Errorf("VM '%s' not found", name)
-			}
-
 			switch key {
 			case "cpus", "memory", "disk":
 				n, err := strconv.Atoi(value)
@@ -65,7 +57,11 @@ CPU, memory and disk changes take effect when the VM next starts.`,
 				case "disk":
 					want.DiskSizeMB = n
 				}
-				changed, err := lifecycle.Resize(cfg, existingVM, want)
+				existingVM, err := vm.Load(cfg.GetPaths().VMs, name)
+				if err != nil {
+					return fmt.Errorf("VM '%s' not found", name)
+				}
+				changed, err := lifecycle.Resize(cfg, existingVM, want, cliOptions(""))
 				if err != nil {
 					return err
 				}
@@ -84,35 +80,41 @@ CPU, memory and disk changes take effect when the VM next starts.`,
 				if err != nil {
 					return err
 				}
-				existingVM.AutoStart = on
+				if err := lifecycle.EditVM(cfg, name, "changing autostart", cliOptions(""), func(v *vm.VM) error {
+					v.AutoStart = on
+					return nil
+				}); err != nil {
+					return err
+				}
 			case "restrict-local-networks":
 				on, err := parseOnOff(value)
 				if err != nil {
 					return err
 				}
-				if on {
-					if err := lifecycle.CheckRestrictedDNS(existingVM.DNSServers); err != nil {
-						return err
-					}
-				}
-				existingVM.RestrictLocalNetworks = on
 				if on && !network.NftAvailable() {
 					fmt.Fprintln(os.Stderr, nftMissingWarning)
 				}
-				// A running VM changes now. Otherwise its next start applies it.
-				hypervisor.UpdateVMState(existingVM)
-				if existingVM.State == vm.StateRunning {
-					if err := lifecycle.ApplyRestriction(newNetManager(), existingVM); err != nil {
-						return fmt.Errorf("failed to update local network restriction: %w", err)
+				if err := lifecycle.EditVM(cfg, name, "changing local network access", cliOptions(""), func(v *vm.VM) error {
+					if on {
+						if err := lifecycle.CheckRestrictedDNS(v.DNSServers); err != nil {
+							return err
+						}
 					}
+					v.RestrictLocalNetworks = on
+					// A running VM changes now. Otherwise its next start applies it.
+					if v.State == vm.StateRunning {
+						if err := lifecycle.ApplyRestriction(newNetManager(), v); err != nil {
+							return fmt.Errorf("failed to update local network restriction: %w", err)
+						}
+					}
+					return nil
+				}); err != nil {
+					return err
 				}
 			default:
 				return fmt.Errorf("unknown setting %q (supported: autostart, restrict-local-networks, cpus, memory, disk)", key)
 			}
 
-			if err := existingVM.Save(paths.VMs); err != nil {
-				return fmt.Errorf("failed to save VM: %w", err)
-			}
 			fmt.Printf("VM '%s': %s set to %s\n", name, key, value)
 			return nil
 		},

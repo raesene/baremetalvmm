@@ -3,8 +3,8 @@ package main
 import (
 	"fmt"
 
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/image"
+	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
 	"github.com/spf13/cobra"
@@ -248,18 +248,13 @@ Examples:
 
 			paths := cfg.GetPaths()
 
-			existingVM, err := vm.Load(paths.VMs, vmName)
-			if err != nil {
-				return fmt.Errorf("VM '%s' not found: %w", vmName, err)
-			}
-
-			hypervisor.UpdateVMState(existingVM)
-			if existingVM.State == vm.StateRunning {
-				return fmt.Errorf("VM '%s' is running. Stop it first before taking a snapshot", vmName)
-			}
-
-			imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
-			return imgMgr.SnapshotVMRootfs(vmName, paths.VMs, imageName)
+			return lifecycle.WithVM(cfg, vmName, "copying its disk", cliOptions(""), func(v *vm.VM) error {
+				if v.State == vm.StateRunning {
+					return fmt.Errorf("VM '%s' is running. Stop it first before taking a snapshot", vmName)
+				}
+				imgMgr := image.NewManager(paths.Kernels, paths.Rootfs)
+				return imgMgr.SnapshotVMRootfs(vmName, paths.VMs, imageName)
+			})
 		},
 	}
 	snapshotCmd.Flags().String("name", "", "Name for the snapshot image (required)")

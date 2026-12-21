@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
+	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/network"
 	"github.com/raesene/baremetalvmm/internal/portforward"
 	"github.com/raesene/baremetalvmm/internal/validate"
@@ -101,34 +102,14 @@ func formForward(r *http.Request) (vm.PortForward, error) {
 
 // addForward adds pf to the named VM, saves it and records the event.
 func (s *Server) addForward(r *http.Request, name string, pf vm.PortForward) (live bool, code int, err error) {
-	paths := s.cfg.GetPaths()
-	all, err := loadAllVMs(paths.VMs)
-	if err != nil {
-		return false, http.StatusInternalServerError, err
-	}
-	var v *vm.VM
-	for _, candidate := range all {
-		if candidate.Name == name {
-			v = candidate
-		}
-	}
-	if v == nil {
-		return false, http.StatusNotFound, errors.New("VM not found")
-	}
-
-	netMgr := s.netManager()
-	live, err = portforward.Add(netMgr, all, v, pf)
-	if err != nil {
-		if errors.Is(err, portforward.ErrExists) {
-			return false, http.StatusConflict, fmt.Errorf("port forward %s already exists", portforward.Format(pf))
-		}
+	_, live, err = lifecycle.AddPortForward(s.cfg, name, pf, logOptions("vm "+name))
+	switch {
+	case errors.Is(err, portforward.ErrExists):
+		return false, http.StatusConflict, fmt.Errorf("port forward %s already exists", portforward.Format(pf))
+	case errors.Is(err, lifecycle.ErrInvalid): // usually the port is taken
 		return false, http.StatusConflict, err
-	}
-	if err := v.Save(paths.VMs); err != nil {
-		if live {
-			_ = netMgr.RemovePortForward(pf.HostPort, pf.GuestPort, v.IPAddress, pf.Protocol)
-		}
-		return false, http.StatusInternalServerError, fmt.Errorf("failed to save VM: %w", err)
+	case err != nil:
+		return false, errorCode(err), err
 	}
 
 	detail := "added " + portforward.Format(pf)
@@ -142,24 +123,12 @@ func (s *Server) addForward(r *http.Request, name string, pf vm.PortForward) (li
 // removeForward removes a forward from the named VM. An empty protocol
 // matches either if only one forward has those ports.
 func (s *Server) removeForward(r *http.Request, name string, hostPort, guestPort int, protocol string) (int, error) {
-	paths := s.cfg.GetPaths()
-	v, err := vm.Load(paths.VMs, name)
-	if err != nil {
-		return http.StatusNotFound, errors.New("VM not found")
-	}
-	i, err := portforward.Find(v, hostPort, guestPort, protocol)
+	removed, err := lifecycle.RemovePortForward(s.cfg, name, hostPort, guestPort, protocol, logOptions("vm "+name))
 	if errors.Is(err, portforward.ErrNotFound) {
 		return http.StatusNotFound, fmt.Errorf("port forward %d:%d not found", hostPort, guestPort)
 	}
 	if err != nil {
-		return http.StatusBadRequest, err
-	}
-	removed, err := portforward.Remove(s.netManager(), v, i)
-	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("failed to remove firewall rules: %w", err)
-	}
-	if err := v.Save(paths.VMs); err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("firewall rules removed, but failed to save VM: %w", err)
+		return errorCode(err), err
 	}
 	s.sseBroker.Note(kindVM, name, "port-forward", requestSource(r), "removed "+portforward.Format(removed))
 	return http.StatusOK, nil
@@ -239,17 +208,11 @@ func (s *Server) handlePortForwardApply(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	v, err := vm.Load(s.cfg.GetPaths().VMs, name)
-	if err != nil {
-		http.Error(w, "VM not found", http.StatusNotFound)
-		return
-	}
-	hypervisor.UpdateVMState(v)
-	if v.State != vm.StateRunning {
-		s.renderForwardError(w, r, name, errors.New("VM is not running; its forwards apply when it starts"))
-		return
-	}
-	if err := portforward.Apply(s.netManager(), v); err != nil {
+	if _, err := lifecycle.ApplyPortForwards(s.cfg, name, logOptions("vm "+name)); err != nil {
+		if errors.Is(err, lifecycle.ErrNotFound) {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
 		s.renderForwardError(w, r, name, err)
 		return
 	}

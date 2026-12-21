@@ -214,3 +214,12 @@ func TestUDPForwardRules(t *testing.T) {
 		t.Error("udp PREROUTING rule missing")
 	}
 }
+
+func TestIptablesWaitsForItsLock(t *testing.T) {
+	if got := strings.Join(commandArgs("iptables", []string{"-t", "nat", "-L"}), " "); got != "-w 10 -t nat -L" {
+		t.Errorf("iptables %s", got)
+	}
+	if got := strings.Join(commandArgs("ip", []string{"link"}), " "); got != "link" {
+		t.Errorf("ip %s", got)
+	}
+}

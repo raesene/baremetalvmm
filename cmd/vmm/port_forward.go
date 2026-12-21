@@ -8,6 +8,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/raesene/baremetalvmm/internal/hypervisor"
+	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/network"
 	"github.com/raesene/baremetalvmm/internal/portforward"
 	"github.com/raesene/baremetalvmm/internal/validate"
@@ -43,31 +44,13 @@ while it is stopped, and put back when it starts.`,
 			if err != nil {
 				return err
 			}
-			paths := cfg.GetPaths()
-
-			all, err := vm.List(paths.VMs)
-			if err != nil {
-				return fmt.Errorf("failed to list VMs: %w", err)
-			}
-			existingVM := findVM(all, name)
-			if existingVM == nil {
-				return fmt.Errorf("VM '%s' not found", name)
-			}
-			hypervisor.UpdateVMState(existingVM)
-
-			live, err := portforward.Add(newNetManager(), all, existingVM, pf)
+			existingVM, live, err := lifecycle.AddPortForward(cfg, name, pf, cliOptions(""))
 			if errors.Is(err, portforward.ErrExists) {
 				fmt.Printf("Port forward %s already exists on VM '%s'\n", portforward.Format(pf), name)
 				return nil
 			}
 			if err != nil {
-				return fmt.Errorf("failed to add port forward: %w", err)
-			}
-			if err := existingVM.Save(paths.VMs); err != nil {
-				if live {
-					_ = newNetManager().RemovePortForward(pf.HostPort, pf.GuestPort, existingVM.IPAddress, pf.Protocol)
-				}
-				return fmt.Errorf("failed to save VM: %w", err)
+				return err
 			}
 
 			if live {
@@ -159,26 +142,12 @@ while it is stopped, and put back when it starts.`,
 			if hasProtocolSuffix(args[1]) {
 				proto = pf.Protocol
 			}
-			paths := cfg.GetPaths()
-
-			existingVM, err := vm.Load(paths.VMs, name)
-			if err != nil {
-				return fmt.Errorf("VM '%s' not found", name)
-			}
-
-			i, err := portforward.Find(existingVM, pf.HostPort, pf.GuestPort, proto)
+			removed, err := lifecycle.RemovePortForward(cfg, name, pf.HostPort, pf.GuestPort, proto, cliOptions(""))
 			if errors.Is(err, portforward.ErrNotFound) {
 				return fmt.Errorf("port forward %d:%d not found on VM '%s'", pf.HostPort, pf.GuestPort, name)
 			}
 			if err != nil {
 				return err
-			}
-			removed, err := portforward.Remove(newNetManager(), existingVM, i)
-			if err != nil {
-				return fmt.Errorf("failed to remove firewall rules: %w", err)
-			}
-			if err := existingVM.Save(paths.VMs); err != nil {
-				return fmt.Errorf("firewall rules removed, but failed to save VM: %w", err)
 			}
 
 			fmt.Printf("Port forward removed: %s\n", portforward.Format(removed))
@@ -198,20 +167,13 @@ while it is stopped, and put back when it starts.`,
 			if err := validate.VMName(name); err != nil {
 				return err
 			}
-			existingVM, err := vm.Load(cfg.GetPaths().VMs, name)
+			existingVM, err := lifecycle.ApplyPortForwards(cfg, name, cliOptions(""))
 			if err != nil {
-				return fmt.Errorf("VM '%s' not found", name)
-			}
-			hypervisor.UpdateVMState(existingVM)
-			if existingVM.State != vm.StateRunning {
-				return fmt.Errorf("VM '%s' is not running; its forwards are applied when it starts", name)
+				return err
 			}
 			if len(existingVM.PortForwards) == 0 {
 				fmt.Printf("VM '%s' has no port forwards configured\n", name)
 				return nil
-			}
-			if err := portforward.Apply(newNetManager(), existingVM); err != nil {
-				return fmt.Errorf("failed to apply port forwards: %w", err)
 			}
 			fmt.Printf("Applied %d port forward(s) for VM '%s'\n", len(existingVM.PortForwards), name)
 			return nil

@@ -54,6 +54,12 @@ func CreateVM(cfg *config.Config, spec VMSpec) (*vm.VM, error) {
 		return nil, fmt.Errorf("failed to create directories: %w", err)
 	}
 	paths := cfg.GetPaths()
+	// Held until the VM is saved, so nobody else can take its name or ports
+	unlock, err := lockRecords(cfg, "creating VM '"+spec.Name+"'", Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if vm.Exists(paths.VMs, spec.Name) {
 		return nil, kindError{fmt.Errorf("VM '%s' already exists", spec.Name), ErrExists}
 	}
@@ -62,7 +68,6 @@ func CreateVM(cfg *config.Config, spec VMSpec) (*vm.VM, error) {
 	if err := checkImageAndKernel(imgMgr, spec.Image, spec.Kernel); err != nil {
 		return nil, err
 	}
-	var err error
 	spec.Backend, spec.Kernel, err = ChooseBackend(imgMgr, spec.Backend, spec.Nested, spec.Kernel)
 	if err != nil {
 		return nil, invalid(err)

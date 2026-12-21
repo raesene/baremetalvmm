@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -152,6 +153,9 @@ func (s *Server) provisionCluster(cl *cluster.Cluster, source string) {
 	start := func(v *vm.VM) error { return s.startVMTracked(v, source) }
 	if err := lifecycle.ProvisionCluster(s.cfg, cl, start, logOptions("cluster "+cl.Name)); err != nil {
 		log.Printf("cluster %s: %v", cl.Name, err)
+		if errors.Is(err, lifecycle.ErrNotFound) {
+			return // deleted meanwhile, which has been recorded
+		}
 		s.sseBroker.Record(kindCluster, cl.Name, string(cl.State), source, err.Error())
 		return
 	}
@@ -194,13 +198,15 @@ func (s *Server) deleteCluster(w http.ResponseWriter, r *http.Request) {
 	release := s.sseBroker.Hold(kindCluster, name)
 	defer release()
 
-	deleted, err := lifecycle.DeleteCluster(s.cfg, cl, logOptions("cluster "+name))
+	opts := logOptions("cluster " + name)
+	opts.Force = true
+	deleted, err := lifecycle.DeleteCluster(s.cfg, cl, opts)
 	for _, vmName := range deleted {
 		s.sseBroker.Record(kindVM, vmName, stateDeleted, source, "cluster "+name)
 	}
 	if err != nil {
 		s.sseBroker.Note(kindCluster, name, "failed", source, "delete: "+err.Error())
-		httpError(w, r, err.Error(), http.StatusInternalServerError)
+		httpError(w, r, err.Error(), errorCode(err))
 		return
 	}
 	s.sseBroker.Record(kindCluster, name, stateDeleted, source, "")
@@ -275,7 +281,7 @@ func (s *Server) handleAPIClusterCreate(w http.ResponseWriter, r *http.Request) 
 	}
 	status, err := s.createCluster(spec, requestSource(r))
 	if err != nil {
-		jsonError(w, err.Error(), createErrorCode(err))
+		jsonError(w, err.Error(), errorCode(err))
 		return
 	}
 	jsonCreated(w, status)

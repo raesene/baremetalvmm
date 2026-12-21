@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -159,7 +160,9 @@ func clusterCreateCmd() *cobra.Command {
 				fmt.Printf("  Created VM '%s'\n", v.Name)
 			}
 
-			if err := lifecycle.ProvisionCluster(cfg, cl, nil, cliOptions("")); err != nil {
+			if err := lifecycle.ProvisionCluster(cfg, cl, nil, cliOptions("")); errors.Is(err, lifecycle.ErrNotFound) {
+				return err // deleted meanwhile, with its VMs
+			} else if err != nil {
 				return fmt.Errorf("cluster '%s' not ready: %w\nVMs are left running for debugging. Use 'vmm cluster delete %s -f' to clean up", name, err, name)
 			}
 
@@ -236,13 +239,13 @@ func clusterDeleteCmd() *cobra.Command {
 				return fmt.Errorf("cluster '%s' not found", name)
 			}
 
-			if cl.State == cluster.StateRunning && !force {
-				return fmt.Errorf("cluster '%s' is running. Use --force to delete", name)
+			opts := cliOptions("  ")
+			opts.Force = force
+			_, err = lifecycle.DeleteCluster(cfg, cl, opts)
+			if errors.Is(err, lifecycle.ErrVMRunning) {
+				return fmt.Errorf("%w. Use --force to delete", err)
 			}
-
-			fmt.Printf("Deleting cluster '%s'...\n", name)
-
-			if _, err := lifecycle.DeleteCluster(cfg, cl, cliOptions("  ")); err != nil {
+			if err != nil {
 				return err
 			}
 
@@ -326,7 +329,7 @@ func clusterKubeconfigCmd() *cobra.Command {
 				return err
 			}
 
-			if err := cluster.MergeKubeconfig(name, kubeconfigYAML); err != nil {
+			if err := lifecycle.MergeKubeconfig(cfg, name, kubeconfigYAML, cliOptions("")); err != nil {
 				return fmt.Errorf("failed to merge kubeconfig: %w", err)
 			}
 

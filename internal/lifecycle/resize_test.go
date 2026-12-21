@@ -35,7 +35,7 @@ func testVM(t *testing.T) (*config.Config, *vm.VM) {
 func TestResizeCPUAndMemory(t *testing.T) {
 	cfg, v := testVM(t)
 
-	changed, err := Resize(cfg, v, Resources{CPUs: 4, MemoryMB: 2048})
+	changed, err := Resize(cfg, v, Resources{CPUs: 4, MemoryMB: 2048}, Options{})
 	if err != nil {
 		t.Fatalf("Resize: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestResizeCPUAndMemory(t *testing.T) {
 	}
 
 	// Asking for the sizes it already has changes nothing.
-	changed, err = Resize(cfg, saved, Resources{CPUs: 4})
+	changed, err = Resize(cfg, saved, Resources{CPUs: 4}, Options{})
 	if err != nil || len(changed) != 0 {
 		t.Errorf("no-op resize: changed=%q err=%v", changed, err)
 	}
@@ -67,7 +67,7 @@ func TestResizeRejectsInvalid(t *testing.T) {
 		{MemoryMB: 64},
 		{DiskSizeMB: 100},
 	} {
-		if _, err := Resize(cfg, v, want); !errors.Is(err, ErrInvalidResources) {
+		if _, err := Resize(cfg, v, want, Options{}); !errors.Is(err, ErrInvalidResources) {
 			t.Errorf("%+v: got %v, want ErrInvalidResources", want, err)
 		}
 	}
@@ -80,10 +80,10 @@ func TestResizeRejectsInvalid(t *testing.T) {
 // first start creates the disk at that size, so it can shrink too.
 func TestResizeDiskBeforeFirstStart(t *testing.T) {
 	cfg, v := testVM(t)
-	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 4096}); err != nil {
+	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 4096}, Options{}); err != nil {
 		t.Fatalf("grow: %v", err)
 	}
-	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 512}); err != nil {
+	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 512}, Options{}); err != nil {
 		t.Fatalf("shrink: %v", err)
 	}
 	if v.DiskSizeMB != 512 {
@@ -108,14 +108,14 @@ func TestResizeGrowsExistingDisk(t *testing.T) {
 	v.DiskSizeMB = 300
 
 	// Shrinking an existing disk is refused and leaves it alone.
-	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 256, CPUs: 2}); !errors.Is(err, ErrDiskShrink) {
+	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 256, CPUs: 2}, Options{}); !errors.Is(err, ErrDiskShrink) {
 		t.Fatalf("shrink: got %v, want ErrDiskShrink", err)
 	}
 	if v.CPUs != 1 {
 		t.Errorf("CPUs changed by a failed resize: %d", v.CPUs)
 	}
 
-	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 512}); err != nil {
+	if _, err := Resize(cfg, v, Resources{DiskSizeMB: 512}, Options{}); err != nil {
 		t.Fatalf("grow: %v", err)
 	}
 	info, err := os.Stat(rootfs)

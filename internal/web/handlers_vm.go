@@ -220,7 +220,7 @@ func (s *Server) handleVMStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.startVMTracked(existingVM, requestSource(r)); err != nil {
-		httpError(w, r, err.Error(), http.StatusInternalServerError)
+		httpError(w, r, err.Error(), errorCode(err))
 		return
 	}
 
@@ -254,8 +254,8 @@ func (s *Server) handleVMStop(w http.ResponseWriter, r *http.Request) {
 
 	s.sseBroker.Record(kindVM, name, string(vm.StateStopping), source, "")
 	if err := lifecycle.Stop(s.cfg, existingVM, logOptions("vm "+name)); err != nil {
-		s.sseBroker.Record(kindVM, name, string(vm.StateError), source, "stop: "+err.Error())
-		httpError(w, r, err.Error(), http.StatusInternalServerError)
+		s.sseBroker.Record(kindVM, name, string(existingVM.State), source, "stop: "+err.Error())
+		httpError(w, r, err.Error(), errorCode(err))
 		return
 	}
 	s.sseBroker.Record(kindVM, name, string(vm.StateStopped), source, "")
@@ -289,9 +289,11 @@ func (s *Server) deleteVM(w http.ResponseWriter, r *http.Request) {
 	release := s.sseBroker.Hold(kindVM, name)
 	defer release()
 
-	if err := lifecycle.Delete(s.cfg, existingVM, logOptions("vm "+name)); err != nil {
+	opts := logOptions("vm " + name)
+	opts.Force = true
+	if err := lifecycle.Delete(s.cfg, existingVM, opts); err != nil {
 		s.sseBroker.Note(kindVM, name, "failed", source, "delete: "+err.Error())
-		httpError(w, r, err.Error(), http.StatusInternalServerError)
+		httpError(w, r, err.Error(), errorCode(err))
 		return
 	}
 	s.sseBroker.Record(kindVM, name, stateDeleted, source, "")
@@ -425,7 +427,7 @@ func (s *Server) handleAPIVMCreate(w http.ResponseWriter, r *http.Request) {
 		PortForwards:          req.PortForwards,
 	})
 	if err != nil {
-		jsonError(w, err.Error(), createErrorCode(err))
+		jsonError(w, err.Error(), errorCode(err))
 		return
 	}
 	s.recordVMCreated(newVM, requestSource(r))
@@ -457,16 +459,26 @@ func logOptions(prefix string) lifecycle.Options {
 	return lifecycle.Options{Progress: logMsg, Warn: logMsg}
 }
 
-// createErrorCode is the HTTP status for a refused or failed create.
-func createErrorCode(err error) int {
-	switch {
-	case errors.Is(err, lifecycle.ErrInvalid):
-		return http.StatusBadRequest
-	case errors.Is(err, lifecycle.ErrExists):
-		return http.StatusConflict
-	default:
-		return http.StatusInternalServerError
+// errorCode is the HTTP status for an operation's error.
+func errorCode(err error) int {
+	for _, kind := range []struct {
+		err  error
+		code int
+	}{
+		{lifecycle.ErrInvalid, http.StatusBadRequest},
+		{lifecycle.ErrInvalidResources, http.StatusBadRequest},
+		{lifecycle.ErrNotFound, http.StatusNotFound},
+		{lifecycle.ErrExists, http.StatusConflict},
+		{lifecycle.ErrBusy, http.StatusConflict},
+		{lifecycle.ErrVMRunning, http.StatusConflict},
+		{lifecycle.ErrNotRunning, http.StatusConflict},
+		{lifecycle.ErrDiskShrink, http.StatusConflict},
+	} {
+		if errors.Is(err, kind.err) {
+			return kind.code
+		}
 	}
+	return http.StatusInternalServerError
 }
 
 func formInt(r *http.Request, name string, defaultVal int) int {

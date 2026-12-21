@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -26,13 +25,6 @@ func stopCmd() *cobra.Command {
 			existingVM, err := vm.Load(paths.VMs, name)
 			if err != nil {
 				return fmt.Errorf("VM '%s' not found", name)
-			}
-
-			// Update state
-			hypervisor.UpdateVMState(existingVM)
-
-			if existingVM.State != vm.StateRunning {
-				return fmt.Errorf("VM '%s' is not running (state: %s)", name, existingVM.State)
 			}
 
 			if err := lifecycle.Stop(cfg, existingVM, cliOptions("")); err != nil {

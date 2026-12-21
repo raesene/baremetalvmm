@@ -1,14 +1,11 @@
 package web
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/snapshot"
 	"github.com/raesene/baremetalvmm/internal/validate"
@@ -36,26 +33,15 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hv, err := hypervisor.SnapshotterFor(v)
-	if err != nil {
-		httpError(w, r, err.Error(), http.StatusConflict)
-		return
-	}
-	hv.UpdateVMState(v)
-	if v.State != vm.StateRunning {
-		httpError(w, r, "VM must be running to take a snapshot", http.StatusConflict)
-		return
-	}
-
-	snapMgr := snapshot.NewManager(paths.Snapshots)
-	if snapMgr.Exists(name, snapName) {
-		httpError(w, r, fmt.Sprintf("snapshot %q already exists", snapName), http.StatusConflict)
-		return
-	}
-
-	if _, err := snapMgr.Create(context.Background(), hv, v, snapName, true); err != nil {
-		s.sseBroker.Note(kindVM, name, "failed", requestSource(r), "snapshot "+snapName+": "+err.Error())
-		httpError(w, r, err.Error(), http.StatusInternalServerError)
+	if _, err := lifecycle.CreateSnapshot(s.cfg, v, snapName, false, logOptions("vm "+name)); err != nil {
+		code := errorCode(err)
+		if errors.Is(err, lifecycle.ErrInvalid) {
+			code = http.StatusConflict // the VM's backend can't snapshot
+		}
+		if code == http.StatusInternalServerError {
+			s.sseBroker.Note(kindVM, name, "failed", requestSource(r), "snapshot "+snapName+": "+err.Error())
+		}
+		httpError(w, r, err.Error(), code)
 		return
 	}
 	s.sseBroker.Note(kindVM, name, "snapshot", requestSource(r), "created "+snapName)
@@ -88,18 +74,17 @@ func (s *Server) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 	release := s.sseBroker.Hold(kindVM, name)
 	defer release()
 
-	err = lifecycle.RestoreSnapshot(s.cfg, v, snapName, true, logOptions("vm "+name))
-	switch {
-	case errors.Is(err, lifecycle.ErrNotFound):
-		httpError(w, r, err.Error(), http.StatusNotFound)
-		return
-	case errors.Is(err, lifecycle.ErrInvalid):
-		// The VM's backend can't restore this snapshot
-		httpError(w, r, err.Error(), http.StatusConflict)
-		return
-	case err != nil:
-		s.sseBroker.Record(kindVM, name, string(v.State), source, "restore "+snapName+": "+err.Error())
-		httpError(w, r, err.Error(), http.StatusInternalServerError)
+	opts := logOptions("vm " + name)
+	opts.Force = true
+	if err := lifecycle.RestoreSnapshot(s.cfg, v, snapName, true, opts); err != nil {
+		code := errorCode(err)
+		if errors.Is(err, lifecycle.ErrInvalid) {
+			code = http.StatusConflict // the VM's backend can't restore this snapshot
+		}
+		if code == http.StatusInternalServerError {
+			s.sseBroker.Record(kindVM, name, string(v.State), source, "restore "+snapName+": "+err.Error())
+		}
+		httpError(w, r, err.Error(), code)
 		return
 	}
 	s.sseBroker.Note(kindVM, name, "restored", source, "from "+snapName)
@@ -120,11 +105,8 @@ func (s *Server) handleSnapshotDelete(w http.ResponseWriter, r *http.Request) {
 		httpError(w, r, err.Error(), http.StatusBadRequest)
 		return
 	}
-	paths := s.cfg.GetPaths()
-
-	snapMgr := snapshot.NewManager(paths.Snapshots)
-	if err := snapMgr.Delete(name, snapName); err != nil {
-		httpError(w, r, err.Error(), http.StatusInternalServerError)
+	if err := lifecycle.DeleteSnapshot(s.cfg, name, snapName, logOptions("vm "+name)); err != nil {
+		httpError(w, r, err.Error(), errorCode(err))
 		return
 	}
 	s.sseBroker.Note(kindVM, name, "snapshot", requestSource(r), "deleted "+snapName)
@@ -169,10 +151,8 @@ func (s *Server) handleAPISnapshotDelete(w http.ResponseWriter, r *http.Request)
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	paths := s.cfg.GetPaths()
-	snapMgr := snapshot.NewManager(paths.Snapshots)
-	if err := snapMgr.Delete(name, snapName); err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+	if err := lifecycle.DeleteSnapshot(s.cfg, name, snapName, logOptions("vm "+name)); err != nil {
+		jsonError(w, err.Error(), errorCode(err))
 		return
 	}
 	s.sseBroker.Note(kindVM, name, "snapshot", sourceAPI, "deleted "+snapName)

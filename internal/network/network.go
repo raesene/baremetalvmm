@@ -9,6 +9,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/raesene/baremetalvmm/internal/filelock"
 )
 
 // Manager handles network setup for VMs
@@ -46,6 +49,12 @@ func (m *Manager) prefixLen() string {
 
 // EnsureBridge creates the network bridge if it doesn't exist and ensures NAT is configured
 func (m *Manager) EnsureBridge() error {
+	unlock, err := m.lock("setting up the bridge")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	// Create bridge if it doesn't exist
 	if !m.bridgeExists() {
 		if err := m.runCmd("ip", "link", "add", m.BridgeName, "type", "bridge"); err != nil {
@@ -302,6 +311,11 @@ func (m *Manager) AddPortForward(hostPort, guestPort int, guestIP, protocol stri
 	if err := validateForward(hostPort, guestPort, guestIP, protocol); err != nil {
 		return err
 	}
+	unlock, err := m.lock("adding a port forward")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := m.setupNAT(); err != nil {
 		return fmt.Errorf("failed to set up forwarding rules: %w", err)
 	}
@@ -322,6 +336,11 @@ func (m *Manager) RemovePortForward(hostPort, guestPort int, guestIP, protocol s
 	if err := validateForward(hostPort, guestPort, guestIP, protocol); err != nil {
 		return err
 	}
+	unlock, err := m.lock("removing a port forward")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	rules := append(forwardRules(hostPort, guestPort, guestIP, protocol),
 		legacyForwardRule(hostPort, guestPort, guestIP, protocol))
 	var errs []error
@@ -444,12 +463,36 @@ func (m *Manager) TapExists(tapName string) bool {
 	return err == nil
 }
 
+// lockFile is in /run, not the data dir, because the bridge and firewall
+// belong to the host, whichever data dir is configured.
+const lockFile = "/run/vmm-network.lock"
+
+// lock keeps other vmm processes from changing the bridge and firewall while
+// this one checks for rules and adds those missing. Without it two starts at
+// once could both find a rule missing and add it twice.
+func (m *Manager) lock(op string) (unlock func(), err error) {
+	if m.run != nil {
+		return func() {}, nil
+	}
+	return filelock.Acquire(lockFile, op, time.Minute, nil)
+}
+
+// commandArgs makes iptables wait for its own lock, which Docker, ufw and
+// others also take, for up to 10s. By default it fails at once, and a failed
+// check would look like a missing rule.
+func commandArgs(name string, args []string) []string {
+	if name != "iptables" {
+		return args
+	}
+	return append([]string{"-w", "10"}, args...)
+}
+
 // runCmd executes a command, or the test runner when one is set.
 func (m *Manager) runCmd(name string, args ...string) error {
 	if m.run != nil {
 		return m.run(name, args...)
 	}
-	cmd := exec.Command(name, args...)
+	cmd := exec.Command(name, commandArgs(name, args)...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s%s", err, string(output), missingExtensionHint(name, output))

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/raesene/baremetalvmm/internal/config"
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
 	"github.com/raesene/baremetalvmm/internal/image"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -20,7 +19,8 @@ type Resources struct {
 	DiskSizeMB int
 }
 
-// ErrVMRunning is returned when a VM has to be stopped first.
+// ErrVMRunning is returned when a VM or cluster has to be stopped first, or is
+// already running.
 var ErrVMRunning = errors.New("stop the VM first")
 
 // ErrDiskShrink is returned for a disk size below the VM's current disk.
@@ -38,7 +38,7 @@ var ErrInvalidResources = errors.New("invalid resources")
 //
 // It returns a description of each value that changed, empty when the VM
 // already had the sizes asked for.
-func Resize(cfg *config.Config, v *vm.VM, want Resources) ([]string, error) {
+func Resize(cfg *config.Config, v *vm.VM, want Resources, opts Options) ([]string, error) {
 	if want == (Resources{}) {
 		return nil, kindError{errors.New("nothing to change: give a CPU count, memory or disk size"), ErrInvalidResources}
 	}
@@ -58,7 +58,11 @@ func Resize(cfg *config.Config, v *vm.VM, want Resources) ([]string, error) {
 		}
 	}
 
-	hypervisor.UpdateVMState(v)
+	unlock, err := lockVM(cfg, v, "resizing", opts)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	switch v.State {
 	case vm.StateRunning, vm.StateStarting, vm.StateStopping:
 		return nil, fmt.Errorf("VM '%s' is %s: %w", v.Name, v.State, ErrVMRunning)

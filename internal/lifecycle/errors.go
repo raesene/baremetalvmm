@@ -11,6 +11,11 @@ var (
 	ErrExists = errors.New("already exists")
 	// ErrNotFound is something named in the request that doesn't exist.
 	ErrNotFound = errors.New("not found")
+	// ErrBusy is a VM or cluster something else is working on.
+	ErrBusy = errors.New("busy")
+	// ErrNotRunning is returned for operations on a running VM. See also
+	// ErrVMRunning.
+	ErrNotRunning = errors.New("not running")
 )
 
 // kindError marks an error as one of the kinds above without changing its

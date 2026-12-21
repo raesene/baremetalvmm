@@ -34,21 +34,38 @@ func forwardKey(hostPort, guestPort int, ip, proto string) string {
 }
 
 func (h *fakeHost) AddPortForward(hp, gp int, ip, proto string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.forwards[forwardKey(hp, gp, ip, proto)] = true
 	return nil
 }
 
 func (h *fakeHost) RemovePortForward(hp, gp int, ip, proto string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	delete(h.forwards, forwardKey(hp, gp, ip, proto))
 	return h.forwardError
 }
 
 func (h *fakeHost) PortForwardActive(hp, gp int, ip, proto string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return h.forwards[forwardKey(hp, gp, ip, proto)]
 }
 func (h *fakeHost) PortForwardLegacy(int, int, string, string) bool { return false }
-func (h *fakeHost) TapExists(name string) bool                      { return h.taps[name] }
-func (h *fakeHost) DeleteTap(name string) error                     { delete(h.taps, name); return nil }
+
+func (h *fakeHost) TapExists(name string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.taps[name]
+}
+
+func (h *fakeHost) DeleteTap(name string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.taps, name)
+	return nil
+}
 
 func (h *fakeHost) SetLocalNetworkRestriction(restrict bool, _, _, ip string) error {
 	h.restricted[ip] = restrict
@@ -149,7 +166,6 @@ func TestStopAllStopsTogetherAndReportsEach(t *testing.T) {
 	h, cfg := newFakeHost(t), testConfig(t)
 	a, b, c := h.runningVM(t, cfg, "a", 2), h.runningVM(t, cfg, "b", 3), h.runningVM(t, cfg, "c", 4)
 	h.unstoppable["b"] = true
-	b.Backend = "" // a backend this build can check on
 
 	// Each terminate waits for all three to have begun
 	var begun sync.WaitGroup
@@ -160,7 +176,7 @@ func TestStopAllStopsTogetherAndReportsEach(t *testing.T) {
 	if errs[0] != nil || errs[1] == nil || errs[2] != nil {
 		t.Fatalf("errs = %v, want only b's", errs)
 	}
-	for name, want := range map[string]vm.State{"a": vm.StateStopped, "b": vm.StateError, "c": vm.StateStopped} {
+	for name, want := range map[string]vm.State{"a": vm.StateStopped, "b": vm.StateRunning, "c": vm.StateStopped} {
 		if v, err := vm.Load(cfg.GetPaths().VMs, name); err != nil || v.State != want {
 			t.Errorf("%s saved as %+v (%v), want %s", name, v, err, want)
 		}
@@ -189,7 +205,10 @@ func TestDeleteLeavesNothingBehind(t *testing.T) {
 		h, cfg := newFakeHost(t), testConfig(t)
 		v := h.runningVM(t, cfg, "gone", 2)
 		v.State = state
-		if err := Delete(cfg, v, Options{}); err != nil {
+		if err := v.Save(cfg.GetPaths().VMs); err != nil {
+			t.Fatal(err)
+		}
+		if err := Delete(cfg, v, Options{Force: true}); err != nil {
 			t.Fatalf("%s: %v", state, err)
 		}
 		if left := filesNamed(t, cfg, "gone"); len(left) != 0 {
@@ -207,7 +226,7 @@ func TestDeleteKeepsVMThatWontStop(t *testing.T) {
 	h.unstoppable["stuck"] = true
 	before := filesNamed(t, cfg, "stuck")
 	for range 2 { // failing once mustn't make the second try succeed
-		if err := Delete(cfg, v, Options{}); err == nil {
+		if err := Delete(cfg, v, Options{Force: true}); err == nil {
 			t.Fatal("deleted a VM whose process is still running")
 		}
 	}
@@ -263,7 +282,7 @@ func TestStopClusterStopsControlPlaneLast(t *testing.T) {
 func TestDeleteClusterLeavesNothingBehind(t *testing.T) {
 	h, cfg := newFakeHost(t), testConfig(t)
 	cl := testCluster(t, h, cfg)
-	deleted, err := DeleteCluster(cfg, cl, Options{})
+	deleted, err := DeleteCluster(cfg, cl, Options{Force: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +309,7 @@ func TestDeleteClusterCanBeRetried(t *testing.T) {
 	paths := cfg.GetPaths()
 	h.unstoppable["kc-worker-1"] = true
 
-	deleted, err := DeleteCluster(cfg, cl, Options{})
+	deleted, err := DeleteCluster(cfg, cl, Options{Force: true})
 	if err == nil || !strings.Contains(err.Error(), "kc-worker-1") {
 		t.Fatalf("err = %v, want one naming the worker", err)
 	}
@@ -302,7 +321,7 @@ func TestDeleteClusterCanBeRetried(t *testing.T) {
 	}
 
 	delete(h.unstoppable, "kc-worker-1")
-	if _, err := DeleteCluster(cfg, cl, Options{}); err != nil {
+	if _, err := DeleteCluster(cfg, cl, Options{Force: true}); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	if left := filesNamed(t, cfg, "kc"); len(left) != 0 {

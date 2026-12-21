@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 
-	"github.com/raesene/baremetalvmm/internal/hypervisor"
+	"github.com/raesene/baremetalvmm/internal/lifecycle"
 	"github.com/raesene/baremetalvmm/internal/mount"
 	"github.com/raesene/baremetalvmm/internal/validate"
 	"github.com/raesene/baremetalvmm/internal/vm"
@@ -39,40 +39,25 @@ Example:
 			}
 			paths := cfg.GetPaths()
 
-			// Load VM
-			existingVM, err := vm.Load(paths.VMs, vmName)
-			if err != nil {
-				return fmt.Errorf("VM '%s' not found", vmName)
-			}
-
-			// Check if VM is running
-			hypervisor.UpdateVMState(existingVM)
-			if existingVM.State == vm.StateRunning {
-				return fmt.Errorf("VM '%s' is running. Stop it before syncing mounts", vmName)
-			}
-
-			// Find the mount with the given tag
-			var targetMount *vm.Mount
-			for i := range existingVM.Mounts {
-				if existingVM.Mounts[i].GuestTag == tag {
-					targetMount = &existingVM.Mounts[i]
-					break
+			err := lifecycle.EditVM(cfg, vmName, "syncing a mount", cliOptions(""), func(v *vm.VM) error {
+				if v.State == vm.StateRunning {
+					return fmt.Errorf("VM '%s' is running. Stop it before syncing mounts", vmName)
 				}
-			}
-
-			if targetMount == nil {
+				for i := range v.Mounts {
+					if v.Mounts[i].GuestTag != tag {
+						continue
+					}
+					fmt.Printf("Syncing mount '%s' for VM '%s'...\n", tag, vmName)
+					if err := mount.NewManager(paths.Mounts).SyncMountImage(&v.Mounts[i], vmName); err != nil {
+						return fmt.Errorf("failed to sync mount: %w", err)
+					}
+					return nil
+				}
 				return fmt.Errorf("mount '%s' not found in VM '%s'", tag, vmName)
+			})
+			if err != nil {
+				return err
 			}
-
-			// Sync the mount
-			fmt.Printf("Syncing mount '%s' for VM '%s'...\n", tag, vmName)
-			mountMgr := mount.NewManager(paths.Mounts)
-			if err := mountMgr.SyncMountImage(targetMount, vmName); err != nil {
-				return fmt.Errorf("failed to sync mount: %w", err)
-			}
-
-			// Save updated mount image path
-			existingVM.Save(paths.VMs)
 
 			fmt.Printf("Mount '%s' synced successfully\n", tag)
 			return nil

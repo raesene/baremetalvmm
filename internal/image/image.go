@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/raesene/baremetalvmm/internal/filelock"
 )
 
 // ImportDockerImage imports a Docker image as a VMM rootfs
@@ -574,6 +576,32 @@ func NewManager(kernelDir, rootfsDir string) *Manager {
 
 // EnsureDefaultImages downloads default kernel and rootfs if not present
 func (m *Manager) EnsureDefaultImages() error {
+	missing := func() bool {
+		_, kernelErr := os.Stat(m.GetDefaultKernelPath())
+		_, rootfsErr := os.Stat(m.GetDefaultRootfsPath())
+		return os.IsNotExist(kernelErr) || os.IsNotExist(rootfsErr)
+	}
+	if !missing() {
+		return nil
+	}
+	unlock, err := m.lockDownloads()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return m.downloadDefaultImages()
+}
+
+// lockDownloads makes downloads take turns. Two of the same image would write
+// to the same temporary file, and the second usually finds it already there.
+func (m *Manager) lockDownloads() (unlock func(), err error) {
+	return filelock.Acquire(filepath.Join(m.KernelDir, ".download.lock"), "downloading an image", 30*time.Minute, func(holder string) {
+		fmt.Printf("Waiting for another download: %s\n", holder)
+	})
+}
+
+// downloadDefaultImages downloads those of the default images still missing.
+func (m *Manager) downloadDefaultImages() error {
 	kernelPath := filepath.Join(m.KernelDir, DefaultKernelName)
 	rootfsPath := filepath.Join(m.RootfsDir, DefaultRootfsName)
 
@@ -971,7 +999,7 @@ func listFiles(dir string) ([]string, error) {
 
 	var files []string
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
 			files = append(files, entry.Name())
 		}
 	}
@@ -1228,6 +1256,11 @@ func (m *Manager) DownloadKernelFromRelease(url, localName string) error {
 	if err := os.MkdirAll(m.KernelDir, 0755); err != nil {
 		return fmt.Errorf("failed to create kernel directory: %w", err)
 	}
+	unlock, err := m.lockDownloads()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	// Try to fetch checksum (best-effort for old releases)
 	expectedHash, checksumErr := m.fetchChecksum(url)
@@ -1257,6 +1290,11 @@ func (m *Manager) DownloadRootfsFromRelease(url, localName string) error {
 	if err := os.MkdirAll(m.RootfsDir, 0755); err != nil {
 		return fmt.Errorf("failed to create rootfs directory: %w", err)
 	}
+	unlock, err := m.lockDownloads()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	// Try to fetch checksum (best-effort for old releases)
 	expectedHash, checksumErr := m.fetchChecksum(url)
