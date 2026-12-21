@@ -176,6 +176,7 @@ jobs:
             gh release edit "$TAG" --notes "$NOTES"
           else
             gh release create "$TAG" \
+              --latest=false \
               --title "$TITLE" \
               --notes "$NOTES" \
               k8s-rootfs.ext4.gz \

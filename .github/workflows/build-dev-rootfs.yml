@@ -92,6 +92,7 @@ jobs:
           Built from \`$BASE_IMAGE\` by GitHub Actions using \`scripts/build-dev-rootfs.sh\`."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             dev-rootfs.ext4.gz \

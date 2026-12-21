@@ -122,6 +122,7 @@ jobs:
           Built by GitHub Actions from \`scripts/build-kernel.sh\`."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             vmlinux.bin \
@@ -240,6 +241,7 @@ jobs:
           Built by GitHub Actions from \`scripts/build-kernel.sh --config-profile security\`."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             security-vmlinux.bin \
@@ -347,6 +349,7 @@ jobs:
           Built by GitHub Actions from \`scripts/build-kernel.sh --config-profile security-kasan\`."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             kasan-vmlinux.bin \
@@ -482,6 +485,7 @@ jobs:
           Built by GitHub Actions from \`scripts/build-kernel.sh --config-profile security\` with post-build source patching."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             cifs-vuln-vmlinux.bin \
@@ -580,6 +584,7 @@ jobs:
           Built by GitHub Actions from \`scripts/build-kernel.sh --config-profile k8s\`."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             k8s-vmlinux.bin \
@@ -672,6 +677,7 @@ jobs:
           Built by GitHub Actions from \`scripts/build-kernel.sh --config-profile nested\`."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             nested-vmlinux.bin \

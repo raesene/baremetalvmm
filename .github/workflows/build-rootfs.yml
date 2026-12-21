@@ -94,6 +94,7 @@ jobs:
           Built from \`$BASE_IMAGE\` by GitHub Actions using \`scripts/build-rootfs.sh\`."
 
           gh release create "$TAG" \
+            --latest=false \
             --title "$TITLE" \
             --notes "$NOTES" \
             rootfs.ext4.gz \
